@@ -1,0 +1,28 @@
+[package]
+name = "oasp-sdk"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+description = "Rust client SDK for the Open Agentic Session Protocol (OASP/1.0-draft)"
+repository = "https://github.com/OminiX-ai/oasp-sdk-rs"
+homepage = "https://www.ominix.ai/oasp/"
+documentation = "https://www.ominix.ai/oasp/zh/schema.html"
+keywords = ["oasp", "ominix", "llm", "agent", "json-rpc"]
+categories = ["api-bindings", "asynchronous", "network-programming"]
+
+[dependencies]
+futures = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
+tracing = "0.1"
+url = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "deny"
