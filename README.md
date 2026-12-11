@@ -21,7 +21,7 @@ Standalone async Rust client SDK for the **Open Agentic Session Protocol (`OASP/
 
 ```toml
 [dependencies]
-oasp-sdk = { git = "https://github.com/OminiX-ai/oasp-sdk-rs.git", tag = "v0.1.0" }
+oasp-sdk = { git = "https://github.com/OminiX-ai/oasp-sdk-rs.git", tag = "v0.1.1" }
 ```
 
 ## Quick Start
