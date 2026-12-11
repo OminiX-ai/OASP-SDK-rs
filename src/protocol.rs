@@ -1,5 +1,6 @@
 //! Typed wire structures for OASP/1.0-draft (ADR 0003 / `oasp-1.0-draft.schema.json`).
 
+use crate::error::OaspErrorCode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -278,6 +279,55 @@ pub struct KvOccupancy {
     pub l15_entries: u64,
     #[serde(default)]
     pub l2_entries: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub l1_pinned_contexts: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub l1_pinned_blocks: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub l1_free_blocks: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub l1_total_blocks: Option<u64>,
+}
+
+/// Per-DP-replica physical KV cache & OASP pin statistics (`/v1/oasp/kv/stats`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DpKvStats {
+    pub dp_idx: usize,
+    #[serde(default)]
+    pub usable_blocks: usize,
+    #[serde(default)]
+    pub free_swa_blocks: usize,
+    #[serde(default)]
+    pub free_c2_blocks: usize,
+    #[serde(default)]
+    pub pinned_contexts: usize,
+    #[serde(default)]
+    pub pinned_swa_blocks: usize,
+    #[serde(default)]
+    pub apc_chunks: usize,
+    #[serde(default)]
+    pub active_seqs: usize,
+    #[serde(default)]
+    pub waiting_seqs: usize,
+    #[serde(default)]
+    pub prefix_cache_queries: u64,
+    #[serde(default)]
+    pub prefix_cache_hits: u64,
+}
+
+/// Engine-level native OASP KV residency & pin telemetry response (`/v1/oasp/kv/stats`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OaspKvStatsResponse {
+    #[serde(default)]
+    pub engine: String,
+    #[serde(default)]
+    pub oasp_native: bool,
+    #[serde(default)]
+    pub dp_size: usize,
+    #[serde(default)]
+    pub stored_contexts: usize,
+    #[serde(default)]
+    pub replicas: Vec<DpKvStats>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -625,6 +675,40 @@ pub struct TaskTiming {
     pub tok_per_s: f64,
 }
 
+/// Lenient deserializer for `TaskEvent.code`: accepts standard OASP `i32` error codes
+/// (e.g. `-32015`) AND gracefully maps symbolic string codes (e.g. `"context_length_exceeded"`)
+/// so a terminal `task.failed` notification is never dropped on deserialization.
+fn deserialize_opt_task_code<'de, D>(deserializer: D) -> Result<Option<i32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    Ok(match val {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => n.as_i64().and_then(|v| i32::try_from(v).ok()),
+        Some(Value::String(s)) => {
+            if let Ok(n) = s.parse::<i32>() {
+                Some(n)
+            } else {
+                match s.to_ascii_lowercase().as_str() {
+                    "context_length_exceeded" => Some(OaspErrorCode::ContextLengthExceeded.as_i32()),
+                    "permission_denied" => Some(OaspErrorCode::PermissionDenied.as_i32()),
+                    "context_not_found" | "ctx_not_found" => {
+                        Some(OaspErrorCode::ContextNotFound.as_i32())
+                    }
+                    "task_not_found" => Some(OaspErrorCode::TaskNotFound.as_i32()),
+                    "group_not_found" => Some(OaspErrorCode::GroupNotFound.as_i32()),
+                    "group_closed" => Some(OaspErrorCode::GroupClosed.as_i32()),
+                    "deadline_missed" => Some(OaspErrorCode::DeadlineMissed.as_i32()),
+                    "unsupported_modality" => Some(OaspErrorCode::UnsupportedModality.as_i32()),
+                    _ => None,
+                }
+            }
+        }
+        _ => None,
+    })
+}
+
 /// Typed `task/event` notification payload delivered on a `TaskStream`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TaskEvent {
@@ -669,8 +753,11 @@ pub struct TaskEvent {
     pub message: Option<String>,
     #[serde(default)]
     pub reason: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_task_code")]
     pub code: Option<i32>,
+    /// Symbolic error code (e.g. `"context_length_exceeded"`, `"model_not_found"`).
+    #[serde(default)]
+    pub error_code: Option<String>,
     /// For `task.prefilling` / `task.preempted`.
     #[serde(default)]
     pub tokens_done: Option<u64>,
@@ -686,6 +773,35 @@ impl TaskEvent {
             self.event_type.as_str(),
             "task.completed" | "task.failed" | "task.cancelled" | "task.deadline_missed"
         )
+    }
+
+    /// Typed OASP error code for `task.failed` / `task.deadline_missed` events, when present.
+    pub fn error_kind(&self) -> Option<OaspErrorCode> {
+        self.code.map(OaspErrorCode::from_code)
+    }
+
+    /// Returns `true` when this terminal event indicates the prompt exceeded the model/engine
+    /// context window (`OaspErrorCode::ContextLengthExceeded` / `"context_length_exceeded"`),
+    /// signaling that an agent client should compact its context rather than rotate providers.
+    pub fn is_context_length_exceeded(&self) -> bool {
+        if self.error_kind() == Some(OaspErrorCode::ContextLengthExceeded) {
+            return true;
+        }
+        if self
+            .error_code
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case("context_length_exceeded"))
+            || self
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.eq_ignore_ascii_case("context_length_exceeded"))
+        {
+            return true;
+        }
+        self.message.as_deref().is_some_and(|m| {
+            let low = m.to_ascii_lowercase();
+            low.contains("context_length_exceeded") || low.contains("maximum context length")
+        })
     }
 
     /// Extract concatenated assistant text from a `task.completed` event's `output` array.

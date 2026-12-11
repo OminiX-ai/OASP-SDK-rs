@@ -1,7 +1,7 @@
 //! OASP/1.0-draft endpoint resolution, WebSocket/UDS framing, and HTTP telemetry helpers.
 
 use crate::error::{OaspError, Result};
-use crate::protocol::EngineState;
+use crate::protocol::{EngineState, OaspKvStatsResponse};
 use futures::{Sink, SinkExt, Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -380,5 +380,9 @@ impl OaspHttpClient {
 
     pub async fn engine_state(&self) -> Result<EngineState> {
         self.get_json("/v1/oasp/state", true).await
+    }
+
+    pub async fn kv_stats(&self) -> Result<OaspKvStatsResponse> {
+        self.get_json("/v1/oasp/kv/stats", true).await
     }
 }

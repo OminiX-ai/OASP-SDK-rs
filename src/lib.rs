@@ -16,15 +16,16 @@ pub use error::{OaspError, OaspErrorCode, Result, RpcError};
 pub use protocol::{
     Acl, CacheOnComplete, CachePolicy, ClientInfo, CtxDropParams, CtxDropResult, CtxForkParams,
     CtxForkResult, CtxHintParams, CtxHintResult, CtxHintState, CtxInspectResult, CtxPinParams,
-    CtxPinResult, CtxUnpinResult, DEFAULT_PROFILES, DeadlinePolicy, EffectiveSchedule,
+    CtxPinResult, CtxUnpinResult, DEFAULT_PROFILES, DeadlinePolicy, DpKvStats, EffectiveSchedule,
     EngineCounters, EngineState, GenerationParams, GroupCancelResult, GroupCreateParams,
     GroupCreateResult, GroupEvent, GroupPolicy, GroupSealResult, GroupStatusResult, HelloParams,
     HelloResult, InputTokensDetails, KvOccupancy, KvResidencyEvent, KvTier, Modality, ModelInfo,
-    OASP_PROTOCOL_VERSION, OutputTokensDetails, PROFILE_CORE_V1, PROFILE_GROUP_V1,
-    PROFILE_MULTIMODAL_V1, PROFILE_SCHED_V1, PinSpec, PreemptionMode, ReasoningEffort,
-    ReplicaState, Schedule, ServerInfo, ServerLimits, StarvationPolicy, TaskAttachResult,
-    TaskCancelResult, TaskEvent, TaskReprioritizeParams, TaskReprioritizeResult, TaskSubmitParams,
-    TaskSubmitResult, TaskTiming, TaskUsage, TelemetryConfig, WarmMode, WorkloadClass,
+    OASP_PROTOCOL_VERSION, OaspKvStatsResponse, OutputTokensDetails, PROFILE_CORE_V1,
+    PROFILE_GROUP_V1, PROFILE_MULTIMODAL_V1, PROFILE_SCHED_V1, PinSpec, PreemptionMode,
+    ReasoningEffort, ReplicaState, Schedule, ServerInfo, ServerLimits, StarvationPolicy,
+    TaskAttachResult, TaskCancelResult, TaskEvent, TaskReprioritizeParams, TaskReprioritizeResult,
+    TaskSubmitParams, TaskSubmitResult, TaskTiming, TaskUsage, TelemetryConfig, WarmMode,
+    WorkloadClass,
 };
 pub use transport::{
     HealthResponse, HttpModelEntry, HttpModelsResponse, OaspEndpoint, OaspHttpClient,

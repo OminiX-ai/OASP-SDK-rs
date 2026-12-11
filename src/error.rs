@@ -26,6 +26,8 @@ pub enum OaspErrorCode {
     ReplayCursorExpired,
     /// Group is sealed or terminal and refuses new member submissions (`-32014`).
     GroupClosed,
+    /// Prompt tokens exceed the model/engine maximum context window (`-32015`).
+    ContextLengthExceeded,
     /// Scheduling TTFT/completion deadline unachievable (`-32020`).
     DeadlineMissed,
     /// Requested modality is unsupported by this worker (`-32030`).
@@ -49,6 +51,7 @@ impl OaspErrorCode {
             -32012 => Self::GroupNotFound,
             -32013 => Self::ReplayCursorExpired,
             -32014 => Self::GroupClosed,
+            -32015 => Self::ContextLengthExceeded,
             -32020 => Self::DeadlineMissed,
             -32030 => Self::UnsupportedModality,
             other => Self::Other(other),
@@ -69,6 +72,7 @@ impl OaspErrorCode {
             Self::GroupNotFound => -32012,
             Self::ReplayCursorExpired => -32013,
             Self::GroupClosed => -32014,
+            Self::ContextLengthExceeded => -32015,
             Self::DeadlineMissed => -32020,
             Self::UnsupportedModality => -32030,
             Self::Other(c) => c,
@@ -150,6 +154,23 @@ impl OaspError {
 
     pub fn is_deadline_missed(&self) -> bool {
         self.rpc_code() == Some(OaspErrorCode::DeadlineMissed)
+    }
+
+    pub fn is_context_length_exceeded(&self) -> bool {
+        if self.rpc_code() == Some(OaspErrorCode::ContextLengthExceeded) {
+            return true;
+        }
+        match self {
+            Self::Rpc(e) => {
+                let low = e.message.to_ascii_lowercase();
+                low.contains("context_length_exceeded") || low.contains("maximum context length")
+            }
+            Self::HttpStatus { status: 400, body } => {
+                let low = body.to_ascii_lowercase();
+                low.contains("context_length_exceeded") || low.contains("maximum context length")
+            }
+            _ => false,
+        }
     }
 
     pub fn replay_bounds(&self) -> Option<(u64, u64)> {

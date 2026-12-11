@@ -7,14 +7,14 @@ Standalone async Rust client SDK for the **Open Agentic Session Protocol (`OASP/
 - **Dual Transports**
   - **WebSocket (`ws://` / `wss://`):** LAN/cluster JSON-RPC 2.0 over `/v1/oasp/ws` with `Authorization: Bearer <key>` and optional `x-ominix-principal` / `x-ominix-max-priority` headers. HTTP(S) base URLs (e.g. `http://127.0.0.1:8000` or `http://127.0.0.1:8000/v1`) automatically normalize to `/v1/oasp/ws`.
   - **Unix Domain Socket (`unix://~/.ominix/oasp.sock`):** Same-host NDJSON JSON-RPC 2.0 with zero HTTP overhead.
-- **HTTP Discovery & Telemetry (`OaspHttpClient`):** Typed clients for `GET /health`, `GET /v1/models`, and `GET /v1/oasp/state`.
+- **HTTP Discovery & Telemetry (`OaspHttpClient`):** Typed clients for `GET /health`, `GET /v1/models`, `GET /v1/oasp/state`, and `GET /v1/oasp/kv/stats` (native HBM KV pin & per-DP APC residency).
 - **Full `oasp/1.0-draft` Method Coverage:**
   - **Session & Telemetry:** `oasp/hello`, `engine/state.get`, periodic `engine/state` push stream, `kv/residency` push stream
   - **Context Tree:** `ctx.fork`, `ctx.inspect`, `ctx.pin`, `ctx.unpin`, `ctx.hint` (both RPC and zero-RTT fire-and-forget notification), `ctx.drop` (single or `cascade: true`)
   - **Tasks & Scheduling:** `task.submit`, `task.reprioritize`, `task.cancel`, `task.attach`, atomic subscribe-on-ack `task/event` streams (`task.queued`, `task.prefilling`, `task.delta`, `task.preempted`, `task.completed`, `task.failed`, `task.cancelled`, `task.deadline_missed`)
   - **Groups:** `group.create` (`all` / `first_n` / `best_effort`), `group.seal`, `group.status`, `group.cancel`, `group/event` push stream
 - **Multiplexed Full-Duplex Client:** Concurrent tasks, parallel group fan-outs, and control RPCs share one persistent connection with zero lost-event race.
-- **Typed Error Codes:** All JSON-RPC & OASP error codes (`-32700..-32603`, `-32000`, `-32003`, `-32010..-32014`, `-32020`, `-32030`) including `-32013` replay bounds extraction.
+- **Typed Error Codes:** All JSON-RPC & OASP error codes (`-32700..-32603`, `-32000`, `-32003`, `-32010..-32015`, `-32020`, `-32030`) including `-32013` replay bounds extraction, `-32015` `ContextLengthExceeded` (`TaskEvent::is_context_length_exceeded()`), and lenient numeric/symbolic `task.failed` code decoding.
 - **Zero `unsafe` code** (`unsafe_code = "deny"`).
 
 ## Installation

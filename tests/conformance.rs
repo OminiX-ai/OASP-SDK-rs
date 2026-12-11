@@ -572,3 +572,96 @@ async fn unix_domain_socket_ndjson_round_trip() {
     client.close();
     server.abort();
 }
+
+#[test]
+fn task_failed_context_length_exceeded_numeric_and_symbolic_codes() {
+    use oasp_sdk::{KvOccupancy, OaspError, OaspKvStatsResponse, RpcError, TaskEvent};
+
+    // Standard numeric OaspErrorCode::ContextLengthExceeded (-32015) + symbolic error_code
+    let ev_num: TaskEvent = serde_json::from_value(json!({
+        "type": "task.failed",
+        "task_id": "tsk_1",
+        "seq": 2,
+        "status": 400,
+        "code": -32015,
+        "error_code": "context_length_exceeded",
+        "reason": "context_length_exceeded",
+        "message": "This model's maximum context length is 79744 tokens. However, you requested 84896 tokens."
+    }))
+    .expect("canonical task.failed must deserialize");
+    assert!(ev_num.is_terminal());
+    assert_eq!(ev_num.code, Some(-32015));
+    assert_eq!(ev_num.error_kind(), Some(OaspErrorCode::ContextLengthExceeded));
+    assert_eq!(ev_num.error_code.as_deref(), Some("context_length_exceeded"));
+    assert!(ev_num.is_context_length_exceeded());
+
+    // Legacy string `code` (e.g. from older gateways) must NEVER fail deserialization or drop task.failed!
+    let ev_str: TaskEvent = serde_json::from_value(json!({
+        "type": "task.failed",
+        "task_id": "tsk_2",
+        "seq": 2,
+        "code": "context_length_exceeded",
+        "message": "Prompt exceeds limit"
+    }))
+    .expect("legacy string code must deserialize cleanly");
+    assert_eq!(ev_str.code, Some(-32015));
+    assert!(ev_str.is_context_length_exceeded());
+
+    // Unknown symbolic string `code` still deserializes cleanly without dropping the event
+    let ev_other: TaskEvent = serde_json::from_value(json!({
+        "type": "task.failed",
+        "task_id": "tsk_3",
+        "seq": 2,
+        "code": "model_not_found",
+        "message": "Unknown model"
+    }))
+    .expect("unknown string code must deserialize cleanly");
+    assert_eq!(ev_other.code, None);
+    assert!(!ev_other.is_context_length_exceeded());
+
+    // OaspError helper
+    let rpc_err = OaspError::Rpc(RpcError {
+        code: OaspErrorCode::ContextLengthExceeded.as_i32(),
+        message: "context limit".into(),
+        data: None,
+    });
+    assert!(rpc_err.is_context_length_exceeded());
+    assert_eq!(OaspErrorCode::from_code(-32015), OaspErrorCode::ContextLengthExceeded);
+
+    // Native KV residency & pin stats parsing
+    let occ: KvOccupancy = serde_json::from_value(json!({
+        "l1_entries": 4,
+        "l1_tokens": 60000,
+        "l1_pct": 0.45,
+        "l1_pinned_contexts": 2,
+        "l1_pinned_blocks": 476,
+        "l1_free_blocks": 147,
+        "l1_total_blocks": 623
+    }))
+    .unwrap();
+    assert_eq!(occ.l1_pinned_contexts, Some(2));
+    assert_eq!(occ.l1_pinned_blocks, Some(476));
+
+    let kv: OaspKvStatsResponse = serde_json::from_value(json!({
+        "engine": "ominix-ascend-rust",
+        "oasp_native": true,
+        "dp_size": 2,
+        "stored_contexts": 14,
+        "replicas": [{
+            "dp_idx": 0,
+            "usable_blocks": 623,
+            "free_swa_blocks": 385,
+            "free_c2_blocks": 504,
+            "pinned_contexts": 1,
+            "pinned_swa_blocks": 238,
+            "apc_chunks": 120,
+            "active_seqs": 0,
+            "waiting_seqs": 0,
+            "prefix_cache_queries": 102400,
+            "prefix_cache_hits": 100352
+        }]
+    }))
+    .unwrap();
+    assert!(kv.oasp_native);
+    assert_eq!(kv.replicas[0].pinned_swa_blocks, 238);
+}
