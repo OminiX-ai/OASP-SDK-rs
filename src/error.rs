@@ -26,7 +26,9 @@ pub enum OaspErrorCode {
     ReplayCursorExpired,
     /// Group is sealed or terminal and refuses new member submissions (`-32014`).
     GroupClosed,
-    /// Prompt tokens exceed the model/engine maximum context window (`-32015`).
+    /// Prompt tokens exceed the model/engine maximum context window
+    /// (canonical `-32022` `context_window_exceeded` per OASP-SPEC-1.0-DRAFT §13;
+    /// legacy `-32015` alias is also accepted on decode).
     ContextLengthExceeded,
     /// Scheduling TTFT/completion deadline unachievable (`-32020`).
     DeadlineMissed,
@@ -51,7 +53,7 @@ impl OaspErrorCode {
             -32012 => Self::GroupNotFound,
             -32013 => Self::ReplayCursorExpired,
             -32014 => Self::GroupClosed,
-            -32015 => Self::ContextLengthExceeded,
+            -32022 | -32015 => Self::ContextLengthExceeded,
             -32020 => Self::DeadlineMissed,
             -32030 => Self::UnsupportedModality,
             other => Self::Other(other),
@@ -72,7 +74,7 @@ impl OaspErrorCode {
             Self::GroupNotFound => -32012,
             Self::ReplayCursorExpired => -32013,
             Self::GroupClosed => -32014,
-            Self::ContextLengthExceeded => -32015,
+            Self::ContextLengthExceeded => -32022,
             Self::DeadlineMissed => -32020,
             Self::UnsupportedModality => -32030,
             Self::Other(c) => c,
@@ -163,11 +165,15 @@ impl OaspError {
         match self {
             Self::Rpc(e) => {
                 let low = e.message.to_ascii_lowercase();
-                low.contains("context_length_exceeded") || low.contains("maximum context length")
+                low.contains("context_window_exceeded")
+                    || low.contains("context_length_exceeded")
+                    || low.contains("maximum context length")
             }
             Self::HttpStatus { status: 400, body } => {
                 let low = body.to_ascii_lowercase();
-                low.contains("context_length_exceeded") || low.contains("maximum context length")
+                low.contains("context_window_exceeded")
+                    || low.contains("context_length_exceeded")
+                    || low.contains("maximum context length")
             }
             _ => false,
         }

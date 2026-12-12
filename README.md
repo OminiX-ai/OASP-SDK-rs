@@ -14,7 +14,7 @@ Standalone async Rust client SDK for the **Open Agentic Session Protocol (`OASP/
   - **Tasks & Scheduling:** `task.submit`, `task.reprioritize`, `task.cancel`, `task.attach`, atomic subscribe-on-ack `task/event` streams (`task.queued`, `task.prefilling`, `task.delta`, `task.preempted`, `task.completed`, `task.failed`, `task.cancelled`, `task.deadline_missed`)
   - **Groups:** `group.create` (`all` / `first_n` / `best_effort`), `group.seal`, `group.status`, `group.cancel`, `group/event` push stream
 - **Multiplexed Full-Duplex Client:** Concurrent tasks, parallel group fan-outs, and control RPCs share one persistent connection with zero lost-event race.
-- **Typed Error Codes:** All JSON-RPC & OASP error codes (`-32700..-32603`, `-32000`, `-32003`, `-32010..-32015`, `-32020`, `-32030`) including `-32013` replay bounds extraction, `-32015` `ContextLengthExceeded` (`TaskEvent::is_context_length_exceeded()`), and lenient numeric/symbolic `task.failed` code decoding.
+- **Typed Error Codes:** All JSON-RPC & OASP error codes (`-32700..-32603`, `-32000`, `-32003`, `-32010..-32014`, `-32020`, `-32022`, `-32030`) including `-32013` replay bounds extraction, canonical `-32022` `context_window_exceeded` (with `-32015` legacy alias via `TaskEvent::is_context_length_exceeded()`), and lenient numeric/symbolic `task.failed` code decoding.
 - **Zero `unsafe` code** (`unsafe_code = "deny"`).
 
 ## Installation

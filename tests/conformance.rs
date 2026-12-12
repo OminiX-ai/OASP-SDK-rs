@@ -577,23 +577,28 @@ async fn unix_domain_socket_ndjson_round_trip() {
 fn task_failed_context_length_exceeded_numeric_and_symbolic_codes() {
     use oasp_sdk::{KvOccupancy, OaspError, OaspKvStatsResponse, RpcError, TaskEvent};
 
-    // Standard numeric OaspErrorCode::ContextLengthExceeded (-32015) + symbolic error_code
+    // Canonical OASP-SPEC-1.0-DRAFT §13 numeric `-32022` (`context_window_exceeded`)
     let ev_num: TaskEvent = serde_json::from_value(json!({
         "type": "task.failed",
         "task_id": "tsk_1",
         "seq": 2,
         "status": 400,
-        "code": -32015,
-        "error_code": "context_length_exceeded",
-        "reason": "context_length_exceeded",
+        "code": -32022,
+        "error_code": "context_window_exceeded",
+        "reason": "context_window_exceeded",
         "message": "This model's maximum context length is 79744 tokens. However, you requested 84896 tokens."
     }))
     .expect("canonical task.failed must deserialize");
     assert!(ev_num.is_terminal());
-    assert_eq!(ev_num.code, Some(-32015));
+    assert_eq!(ev_num.code, Some(-32022));
     assert_eq!(ev_num.error_kind(), Some(OaspErrorCode::ContextLengthExceeded));
-    assert_eq!(ev_num.error_code.as_deref(), Some("context_length_exceeded"));
+    assert_eq!(ev_num.error_code.as_deref(), Some("context_window_exceeded"));
     assert!(ev_num.is_context_length_exceeded());
+
+    // Legacy `-32015` alias remains accepted for backwards compatibility
+    assert_eq!(OaspErrorCode::from_code(-32015), OaspErrorCode::ContextLengthExceeded);
+    assert_eq!(OaspErrorCode::from_code(-32022), OaspErrorCode::ContextLengthExceeded);
+    assert_eq!(OaspErrorCode::ContextLengthExceeded.as_i32(), -32022);
 
     // Legacy string `code` (e.g. from older gateways) must NEVER fail deserialization or drop task.failed!
     let ev_str: TaskEvent = serde_json::from_value(json!({
@@ -604,7 +609,7 @@ fn task_failed_context_length_exceeded_numeric_and_symbolic_codes() {
         "message": "Prompt exceeds limit"
     }))
     .expect("legacy string code must deserialize cleanly");
-    assert_eq!(ev_str.code, Some(-32015));
+    assert_eq!(ev_str.code, Some(-32022));
     assert!(ev_str.is_context_length_exceeded());
 
     // Unknown symbolic string `code` still deserializes cleanly without dropping the event
@@ -626,7 +631,12 @@ fn task_failed_context_length_exceeded_numeric_and_symbolic_codes() {
         data: None,
     });
     assert!(rpc_err.is_context_length_exceeded());
-    assert_eq!(OaspErrorCode::from_code(-32015), OaspErrorCode::ContextLengthExceeded);
+    let legacy_rpc_err = OaspError::Rpc(RpcError {
+        code: -32015,
+        message: "context limit".into(),
+        data: None,
+    });
+    assert!(legacy_rpc_err.is_context_length_exceeded());
 
     // Native KV residency & pin stats parsing
     let occ: KvOccupancy = serde_json::from_value(json!({

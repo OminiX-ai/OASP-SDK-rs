@@ -676,8 +676,8 @@ pub struct TaskTiming {
 }
 
 /// Lenient deserializer for `TaskEvent.code`: accepts standard OASP `i32` error codes
-/// (e.g. `-32015`) AND gracefully maps symbolic string codes (e.g. `"context_length_exceeded"`)
-/// so a terminal `task.failed` notification is never dropped on deserialization.
+/// (e.g. `-32022`) AND gracefully maps symbolic string codes (e.g. `"context_window_exceeded"` /
+/// `"context_length_exceeded"`) so a terminal `task.failed` notification is never dropped.
 fn deserialize_opt_task_code<'de, D>(deserializer: D) -> Result<Option<i32>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -691,7 +691,9 @@ where
                 Some(n)
             } else {
                 match s.to_ascii_lowercase().as_str() {
-                    "context_length_exceeded" => Some(OaspErrorCode::ContextLengthExceeded.as_i32()),
+                    "context_window_exceeded" | "context_length_exceeded" => {
+                        Some(OaspErrorCode::ContextLengthExceeded.as_i32())
+                    }
                     "permission_denied" => Some(OaspErrorCode::PermissionDenied.as_i32()),
                     "context_not_found" | "ctx_not_found" => {
                         Some(OaspErrorCode::ContextNotFound.as_i32())
@@ -787,20 +789,20 @@ impl TaskEvent {
         if self.error_kind() == Some(OaspErrorCode::ContextLengthExceeded) {
             return true;
         }
-        if self
-            .error_code
-            .as_deref()
-            .is_some_and(|c| c.eq_ignore_ascii_case("context_length_exceeded"))
-            || self
-                .reason
-                .as_deref()
-                .is_some_and(|r| r.eq_ignore_ascii_case("context_length_exceeded"))
-        {
+        if self.error_code.as_deref().is_some_and(|c| {
+            c.eq_ignore_ascii_case("context_window_exceeded")
+                || c.eq_ignore_ascii_case("context_length_exceeded")
+        }) || self.reason.as_deref().is_some_and(|r| {
+            r.eq_ignore_ascii_case("context_window_exceeded")
+                || r.eq_ignore_ascii_case("context_length_exceeded")
+        }) {
             return true;
         }
         self.message.as_deref().is_some_and(|m| {
             let low = m.to_ascii_lowercase();
-            low.contains("context_length_exceeded") || low.contains("maximum context length")
+            low.contains("context_window_exceeded")
+                || low.contains("context_length_exceeded")
+                || low.contains("maximum context length")
         })
     }
 
