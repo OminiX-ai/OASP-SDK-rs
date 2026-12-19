@@ -591,13 +591,25 @@ fn task_failed_context_length_exceeded_numeric_and_symbolic_codes() {
     .expect("canonical task.failed must deserialize");
     assert!(ev_num.is_terminal());
     assert_eq!(ev_num.code, Some(-32022));
-    assert_eq!(ev_num.error_kind(), Some(OaspErrorCode::ContextLengthExceeded));
-    assert_eq!(ev_num.error_code.as_deref(), Some("context_window_exceeded"));
+    assert_eq!(
+        ev_num.error_kind(),
+        Some(OaspErrorCode::ContextLengthExceeded)
+    );
+    assert_eq!(
+        ev_num.error_code.as_deref(),
+        Some("context_window_exceeded")
+    );
     assert!(ev_num.is_context_length_exceeded());
 
     // Legacy `-32015` alias remains accepted for backwards compatibility
-    assert_eq!(OaspErrorCode::from_code(-32015), OaspErrorCode::ContextLengthExceeded);
-    assert_eq!(OaspErrorCode::from_code(-32022), OaspErrorCode::ContextLengthExceeded);
+    assert_eq!(
+        OaspErrorCode::from_code(-32015),
+        OaspErrorCode::ContextLengthExceeded
+    );
+    assert_eq!(
+        OaspErrorCode::from_code(-32022),
+        OaspErrorCode::ContextLengthExceeded
+    );
     assert_eq!(OaspErrorCode::ContextLengthExceeded.as_i32(), -32022);
 
     // Legacy string `code` (e.g. from older gateways) must NEVER fail deserialization or drop task.failed!
@@ -674,4 +686,313 @@ fn task_failed_context_length_exceeded_numeric_and_symbolic_codes() {
     .unwrap();
     assert!(kv.oasp_native);
     assert_eq!(kv.replicas[0].pinned_swa_blocks, 238);
+}
+
+#[test]
+fn protocol_incomplete_status_error_codes_and_direct_engine_state() {
+    use oasp_sdk::{
+        EngineState, GroupEvent, HttpModelEntry, IncompleteDetails, ModelInfo, OaspError, RpcError,
+        TaskEvent,
+    };
+
+    // 1. Canonical task.completed with status="incomplete" + incomplete_details
+    let ev_inc: TaskEvent = serde_json::from_value(json!({
+        "type": "task.completed",
+        "task_id": "tsk_inc_1",
+        "seq": 16385,
+        "status": "incomplete",
+        "incomplete_details": { "reason": "max_output_tokens" },
+        "output_ctx_id": null,
+        "output": []
+    }))
+    .expect("incomplete task.completed must deserialize");
+    assert!(ev_inc.is_terminal());
+    assert!(ev_inc.is_incomplete());
+    assert!(ev_inc.is_max_output_tokens());
+    assert_eq!(ev_inc.incomplete_reason(), Some("max_output_tokens"));
+    assert_eq!(
+        ev_inc.incomplete_details,
+        Some(IncompleteDetails {
+            reason: "max_output_tokens".into()
+        })
+    );
+    assert_eq!(ev_inc.output_ctx_id, None);
+
+    // Compatibility: finish_reason="length" alone also marks incomplete/max_output_tokens
+    let ev_len: TaskEvent = serde_json::from_value(json!({
+        "type": "task.completed",
+        "task_id": "tsk_inc_2",
+        "seq": 10,
+        "status": "completed",
+        "finish_reason": "length",
+        "output": []
+    }))
+    .unwrap();
+    assert!(ev_len.is_incomplete());
+    assert!(ev_len.is_max_output_tokens());
+
+    // Normal completed event is NOT incomplete
+    let ev_ok: TaskEvent = serde_json::from_value(json!({
+        "type": "task.completed",
+        "task_id": "tsk_ok",
+        "seq": 4,
+        "status": "completed",
+        "output_ctx_id": "ctx_42",
+        "output": [
+            {"type": "reasoning", "summary": [{"text": "step 1"}]},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "done"}]}
+        ]
+    }))
+    .unwrap();
+    assert!(!ev_ok.is_incomplete());
+    assert!(!ev_ok.is_max_output_tokens());
+    assert_eq!(ev_ok.incomplete_reason(), None);
+    assert_eq!(ev_ok.completed_reasoning(), "step 1");
+    assert_eq!(ev_ok.completed_text(), "done");
+
+    // 2. Canonical OASP-SPEC-1.0-DRAFT §13 error codes (-32021, -32031, -32040)
+    assert_eq!(
+        OaspErrorCode::from_code(-32021),
+        OaspErrorCode::OverloadedShed
+    );
+    assert_eq!(OaspErrorCode::OverloadedShed.as_i32(), -32021);
+    assert_eq!(
+        OaspErrorCode::from_code(-32031),
+        OaspErrorCode::ConstraintInvalid
+    );
+    assert_eq!(OaspErrorCode::ConstraintInvalid.as_i32(), -32031);
+    assert_eq!(
+        OaspErrorCode::from_code(-32040),
+        OaspErrorCode::PreemptedUnrecoverable
+    );
+    assert_eq!(OaspErrorCode::PreemptedUnrecoverable.as_i32(), -32040);
+
+    let err_shed = OaspError::Rpc(RpcError {
+        code: -32021,
+        message: "engine overloaded".into(),
+        data: None,
+    });
+    assert!(err_shed.is_overloaded_shed());
+    let err_cons = OaspError::Rpc(RpcError {
+        code: -32031,
+        message: "invalid grammar".into(),
+        data: None,
+    });
+    assert!(err_cons.is_constraint_invalid());
+    let err_preempt = OaspError::Rpc(RpcError {
+        code: -32040,
+        message: "checkpoint evicted".into(),
+        data: None,
+    });
+    assert!(err_preempt.is_preempted_unrecoverable());
+
+    let ev_shed: TaskEvent = serde_json::from_value(json!({
+        "type": "task.failed",
+        "task_id": "tsk_shed",
+        "seq": 1,
+        "code": "overloaded_shed",
+        "phase": "queue",
+        "message": "memory guard active"
+    }))
+    .unwrap();
+    assert_eq!(ev_shed.error_kind(), Some(OaspErrorCode::OverloadedShed));
+    assert!(ev_shed.is_overloaded_shed());
+    assert_eq!(ev_shed.phase.as_deref(), Some("queue"));
+
+    // 3. ModelInfo.max_output_tokens & HttpModelEntry.effective_context_window
+    let mi: ModelInfo = serde_json::from_value(json!({
+        "id": "glm-5.3",
+        "modality": "llm",
+        "context_window": 1048576,
+        "max_output_tokens": 131072
+    }))
+    .unwrap();
+    assert_eq!(mi.context_window, Some(1_048_576));
+    assert_eq!(mi.max_output_tokens, Some(131_072));
+
+    let hm: HttpModelEntry = serde_json::from_value(json!({
+        "id": "glm-5.3",
+        "context_window": 1048576,
+        "max_output_tokens": 131072
+    }))
+    .unwrap();
+    assert_eq!(hm.effective_context_window(), Some(1_048_576));
+
+    // 4. Direct single-replica EngineState normalization
+    let direct: EngineState = serde_json::from_value(json!({
+        "protocol": "oasp/1.0-draft",
+        "engine_epoch_id": "ep_glm53_1",
+        "ts_ms": 1797650000000u64,
+        "model": "glm-5.3",
+        "active_slots": 3,
+        "max_slots": 4,
+        "waiting_count": 1,
+        "stored_contexts": 231,
+        "context_window": 1048576
+    }))
+    .unwrap();
+    let reps = direct.effective_replicas();
+    assert_eq!(reps.len(), 1);
+    assert_eq!(reps[0].active_slots, 3);
+    assert_eq!(reps[0].max_slots, 4);
+    assert_eq!(reps[0].waiting_count, 1);
+    assert_eq!(reps[0].stored_contexts, Some(231));
+    assert_eq!(reps[0].models, vec!["glm-5.3"]);
+
+    // 5. GroupEvent quorum_unreachable fields
+    let ge: GroupEvent = serde_json::from_value(json!({
+        "type": "group.failed",
+        "group_id": "grp_1",
+        "reason": "quorum_unreachable",
+        "completed": 1,
+        "required": 2
+    }))
+    .unwrap();
+    assert_eq!(ge.completed, Some(1));
+    assert_eq!(ge.required, Some(2));
+}
+
+#[tokio::test]
+async fn websocket_ping_pong_heartbeat_close_and_early_event_burst() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (pong_tx, pong_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        let mut state = MockServerState::default();
+        let mut pong_tx = Some(pong_tx);
+
+        while let Some(Ok(msg)) = ws.next().await {
+            match msg {
+                WsMessage::Pong(p) => {
+                    if let Some(tx) = pong_tx.take() {
+                        let _ = tx.send(p.to_vec());
+                    }
+                }
+                WsMessage::Text(txt) => {
+                    let frame: Value = serde_json::from_str(txt.as_str()).unwrap();
+                    let method = frame["method"].as_str().unwrap_or("");
+                    let id = frame.get("id").cloned().unwrap_or(Value::Null);
+                    if method == "task.submit" {
+                        // Emit server Ping while client is awaiting response, then push >300 early
+                        // events BEFORE the task.submit RPC ack to verify terminal preservation.
+                        ws.send(WsMessage::Ping(b"hb-1".to_vec().into()))
+                            .await
+                            .unwrap();
+                        let tid = "tsk_burst_1";
+                        for seq in 1..=300u64 {
+                            ws.send(WsMessage::Text(
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "task/event",
+                                    "params": {
+                                        "type": "task.delta",
+                                        "task_id": tid,
+                                        "kind": "text",
+                                        "delta": "x",
+                                        "seq": seq
+                                    }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                        }
+                        ws.send(WsMessage::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "task/event",
+                                "params": {
+                                    "type": "task.completed",
+                                    "task_id": tid,
+                                    "seq": 301,
+                                    "status": "incomplete",
+                                    "incomplete_details": {"reason": "max_output_tokens"},
+                                    "output_ctx_id": null,
+                                    "output": []
+                                }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        // Now send the RPC ack AFTER all 301 events.
+                        ws.send(WsMessage::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "task_id": tid,
+                                    "state": "queued",
+                                    "deduplicated": false,
+                                    "effective_schedule": {
+                                        "class": "agent",
+                                        "priority": 140,
+                                        "preemptible": false,
+                                        "clamped": false
+                                    }
+                                }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    } else if method == "ctx.unpin" {
+                        // Send WS Close frame without closing TCP first to verify immediate close.
+                        ws.send(WsMessage::Close(None)).await.unwrap();
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        break;
+                    } else {
+                        for r in state.handle_frame(txt.as_str()) {
+                            ws.send(WsMessage::Text(r.into())).await.unwrap();
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let ep = OaspEndpoint::parse(&format!("ws://{addr}/v1/oasp/ws"), None).unwrap();
+    let client = OaspClient::connect(ep, HelloParams::default())
+        .await
+        .unwrap();
+
+    let mut handle = client
+        .task_submit(TaskSubmitParams {
+            delta: Some(json!("burst")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // Server Ping must have been answered promptly with Pong while waiting!
+    let pong = tokio::time::timeout(std::time::Duration::from_secs(2), pong_rx)
+        .await
+        .expect("server Ping must receive timely Pong")
+        .unwrap();
+    assert_eq!(pong, b"hb-1");
+
+    // All 301 early events (including terminal incomplete) must survive intact.
+    let done = handle.events.wait_terminal().await.unwrap();
+    assert_eq!(done.seq, 301);
+    assert!(done.is_incomplete());
+    assert!(done.is_max_output_tokens());
+
+    // WS Close frame must terminate the client immediately (not wait 5s for TCP FIN).
+    let close_res = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        client.ctx_unpin("ctx_trigger_close"),
+    )
+    .await
+    .expect("WS Close must fail pending RPC promptly");
+    assert!(close_res.is_err());
+    assert!(client.is_closed());
+
+    server.abort();
 }

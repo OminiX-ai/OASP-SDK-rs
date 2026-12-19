@@ -259,6 +259,8 @@ pub struct ModelInfo {
     pub modality: Modality,
     #[serde(default)]
     pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
     #[serde(default)]
     pub kv_tiers: Vec<KvTier>,
     #[serde(default)]
@@ -379,11 +381,65 @@ fn default_max_slots() -> u64 {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EngineState {
+    #[serde(default)]
     pub ts_ms: u64,
     #[serde(default)]
     pub engine_epoch_id: Option<String>,
     #[serde(default)]
     pub replicas: Vec<ReplicaState>,
+    /// Optional flat single-replica telemetry fields returned directly by standalone
+    /// OASP engines (e.g. `glm53-serve`, `dsv41-serve`) when `replicas` is omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_slots: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_slots: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_contexts: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+}
+
+impl EngineState {
+    /// Return normalized per-replica state: returns `self.replicas` when populated,
+    /// or synthesizes a single `ReplicaState` from top-level flat fields for direct engines.
+    pub fn effective_replicas(&self) -> Vec<ReplicaState> {
+        if !self.replicas.is_empty() {
+            return self.replicas.clone();
+        }
+        if self.model.is_none()
+            && self.active_slots.is_none()
+            && self.max_slots.is_none()
+            && self.waiting_count.is_none()
+            && self.stored_contexts.is_none()
+        {
+            return Vec::new();
+        }
+        vec![ReplicaState {
+            id: self
+                .engine_epoch_id
+                .clone()
+                .unwrap_or_else(|| "local-0".to_string()),
+            models: self.model.clone().into_iter().collect(),
+            active_slots: self.active_slots.unwrap_or(0),
+            max_slots: self.max_slots.unwrap_or(1),
+            waiting_count: self.waiting_count.unwrap_or(0),
+            prefill_queue_tokens: 0,
+            starvation_policy: None,
+            preemption_mode: None,
+            estimated_ttft_ms: HashMap::new(),
+            kv_occupancy: None,
+            counters: None,
+            stored_contexts: self.stored_contexts,
+            stored_responses: None,
+            overload: false,
+        }]
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -598,6 +654,8 @@ pub struct TaskSubmitResult {
     #[serde(default)]
     pub deduplicated: bool,
     pub effective_schedule: EffectiveSchedule,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_ttft_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -675,6 +733,13 @@ pub struct TaskTiming {
     pub tok_per_s: f64,
 }
 
+/// Structured reason attached to `task.completed` events whose `status` is `"incomplete"`
+/// (e.g. `{"reason": "max_output_tokens"}` when generation stopped at the output token cap).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncompleteDetails {
+    pub reason: String,
+}
+
 /// Lenient deserializer for `TaskEvent.code`: accepts standard OASP `i32` error codes
 /// (e.g. `-32022`) AND gracefully maps symbolic string codes (e.g. `"context_window_exceeded"` /
 /// `"context_length_exceeded"`) so a terminal `task.failed` notification is never dropped.
@@ -700,9 +765,19 @@ where
                     }
                     "task_not_found" => Some(OaspErrorCode::TaskNotFound.as_i32()),
                     "group_not_found" => Some(OaspErrorCode::GroupNotFound.as_i32()),
+                    "replay_cursor_expired" => Some(OaspErrorCode::ReplayCursorExpired.as_i32()),
                     "group_closed" => Some(OaspErrorCode::GroupClosed.as_i32()),
-                    "deadline_missed" => Some(OaspErrorCode::DeadlineMissed.as_i32()),
-                    "unsupported_modality" => Some(OaspErrorCode::UnsupportedModality.as_i32()),
+                    "deadline_missed" | "deadline_unachievable" => {
+                        Some(OaspErrorCode::DeadlineMissed.as_i32())
+                    }
+                    "overloaded_shed" => Some(OaspErrorCode::OverloadedShed.as_i32()),
+                    "unsupported_modality" | "modality_unsupported" => {
+                        Some(OaspErrorCode::UnsupportedModality.as_i32())
+                    }
+                    "constraint_invalid" => Some(OaspErrorCode::ConstraintInvalid.as_i32()),
+                    "preempted_unrecoverable" => {
+                        Some(OaspErrorCode::PreemptedUnrecoverable.as_i32())
+                    }
                     _ => None,
                 }
             }
@@ -742,6 +817,13 @@ pub struct TaskEvent {
     /// For `task.completed`: `"completed" | "incomplete"`.
     #[serde(default)]
     pub status: Option<Value>,
+    /// For `task.completed` with `status == "incomplete"`: structured truncation reason
+    /// (e.g. `{"reason": "max_output_tokens"}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete_details: Option<IncompleteDetails>,
+    /// Optional OpenAI-compat stop tag (e.g. `"length" | "stop" | "tool_calls"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<String>,
     #[serde(default)]
     pub output_ctx_id: Option<String>,
     #[serde(default)]
@@ -755,9 +837,12 @@ pub struct TaskEvent {
     pub message: Option<String>,
     #[serde(default)]
     pub reason: Option<String>,
+    /// For `task.deadline_missed`: lifecycle phase (`"queue" | "prefill" | "decode"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
     #[serde(default, deserialize_with = "deserialize_opt_task_code")]
     pub code: Option<i32>,
-    /// Symbolic error code (e.g. `"context_length_exceeded"`, `"model_not_found"`).
+    /// Symbolic error code (e.g. `"context_window_exceeded"`, `"overloaded_shed"`).
     #[serde(default)]
     pub error_code: Option<String>,
     /// For `task.prefilling` / `task.preempted`.
@@ -777,13 +862,73 @@ impl TaskEvent {
         )
     }
 
+    /// Returns `true` when a `task.completed` event ended in an incomplete/truncated state
+    /// (`status == "incomplete"`, `incomplete_details` present, or `finish_reason == "length"`).
+    pub fn is_incomplete(&self) -> bool {
+        self.event_type == "task.completed"
+            && (self
+                .status
+                .as_ref()
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case("incomplete"))
+                || self.incomplete_details.is_some()
+                || self
+                    .finish_reason
+                    .as_deref()
+                    .is_some_and(|r| r.eq_ignore_ascii_case("length")))
+    }
+
+    /// Canonical incomplete reason for truncated `task.completed` events
+    /// (e.g. `"max_output_tokens"`).
+    pub fn incomplete_reason(&self) -> Option<&str> {
+        if !self.is_incomplete() {
+            return None;
+        }
+        if let Some(ref d) = self.incomplete_details
+            && !d.reason.is_empty()
+        {
+            return Some(d.reason.as_str());
+        }
+        if self
+            .finish_reason
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case("length"))
+        {
+            return Some("max_output_tokens");
+        }
+        Some("max_output_tokens")
+    }
+
+    /// Returns `true` when generation hit the output token limit (`max_output_tokens` / `length`)
+    /// so agent clients enter max-tokens continuation rather than treating an empty body as `EndTurn`.
+    pub fn is_max_output_tokens(&self) -> bool {
+        self.incomplete_reason().is_some_and(|r| {
+            r.eq_ignore_ascii_case("max_output_tokens")
+                || r.eq_ignore_ascii_case("max_tokens")
+                || r.eq_ignore_ascii_case("length")
+        })
+    }
+
     /// Typed OASP error code for `task.failed` / `task.deadline_missed` events, when present.
     pub fn error_kind(&self) -> Option<OaspErrorCode> {
         self.code.map(OaspErrorCode::from_code)
     }
 
+    /// Returns `true` when this terminal event indicates overload shedding (`-32021`).
+    pub fn is_overloaded_shed(&self) -> bool {
+        self.error_kind() == Some(OaspErrorCode::OverloadedShed)
+            || self
+                .error_code
+                .as_deref()
+                .is_some_and(|c| c.eq_ignore_ascii_case("overloaded_shed"))
+            || self
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.eq_ignore_ascii_case("overloaded_shed"))
+    }
+
     /// Returns `true` when this terminal event indicates the prompt exceeded the model/engine
-    /// context window (`OaspErrorCode::ContextLengthExceeded` / `"context_length_exceeded"`),
+    /// context window (`OaspErrorCode::ContextLengthExceeded` / `"context_window_exceeded"`),
     /// signaling that an agent client should compact its context rather than rotate providers.
     pub fn is_context_length_exceeded(&self) -> bool {
         if self.error_kind() == Some(OaspErrorCode::ContextLengthExceeded) {
@@ -833,13 +978,19 @@ impl TaskEvent {
             return out;
         };
         for item in items {
-            if item.get("type").and_then(Value::as_str) == Some("reasoning")
-                && let Some(parts) = item.get("content").and_then(Value::as_array)
-            {
-                for part in parts {
-                    if let Some(t) = part.get("text").and_then(Value::as_str) {
-                        out.push_str(t);
+            if item.get("type").and_then(Value::as_str) == Some("reasoning") {
+                if let Some(parts) = item
+                    .get("content")
+                    .or_else(|| item.get("summary"))
+                    .and_then(Value::as_array)
+                {
+                    for part in parts {
+                        if let Some(t) = part.get("text").and_then(Value::as_str) {
+                            out.push_str(t);
+                        }
                     }
+                } else if let Some(t) = item.get("text").and_then(Value::as_str) {
+                    out.push_str(t);
                 }
             }
         }
@@ -992,6 +1143,10 @@ pub struct GroupEvent {
     pub policy: Option<GroupPolicy>,
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required: Option<usize>,
     #[serde(default)]
     pub winner_task_ids: Vec<String>,
     #[serde(default)]

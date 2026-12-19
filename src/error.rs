@@ -32,8 +32,14 @@ pub enum OaspErrorCode {
     ContextLengthExceeded,
     /// Scheduling TTFT/completion deadline unachievable (`-32020`).
     DeadlineMissed,
+    /// Engine memory/slot overload guard shed the task (`-32021`).
+    OverloadedShed,
     /// Requested modality is unsupported by this worker (`-32030`).
     UnsupportedModality,
+    /// Malformed `output_constraint` schema or grammar (`-32031`).
+    ConstraintInvalid,
+    /// Preempted task checkpoint was evicted under memory pressure (`-32040`).
+    PreemptedUnrecoverable,
     /// Any other application or implementation-defined error code.
     Other(i32),
 }
@@ -55,7 +61,10 @@ impl OaspErrorCode {
             -32014 => Self::GroupClosed,
             -32022 | -32015 => Self::ContextLengthExceeded,
             -32020 => Self::DeadlineMissed,
+            -32021 => Self::OverloadedShed,
             -32030 => Self::UnsupportedModality,
+            -32031 => Self::ConstraintInvalid,
+            -32040 => Self::PreemptedUnrecoverable,
             other => Self::Other(other),
         }
     }
@@ -76,7 +85,10 @@ impl OaspErrorCode {
             Self::GroupClosed => -32014,
             Self::ContextLengthExceeded => -32022,
             Self::DeadlineMissed => -32020,
+            Self::OverloadedShed => -32021,
             Self::UnsupportedModality => -32030,
+            Self::ConstraintInvalid => -32031,
+            Self::PreemptedUnrecoverable => -32040,
             Self::Other(c) => c,
         }
     }
@@ -156,6 +168,18 @@ impl OaspError {
 
     pub fn is_deadline_missed(&self) -> bool {
         self.rpc_code() == Some(OaspErrorCode::DeadlineMissed)
+    }
+
+    pub fn is_overloaded_shed(&self) -> bool {
+        self.rpc_code() == Some(OaspErrorCode::OverloadedShed)
+    }
+
+    pub fn is_constraint_invalid(&self) -> bool {
+        self.rpc_code() == Some(OaspErrorCode::ConstraintInvalid)
+    }
+
+    pub fn is_preempted_unrecoverable(&self) -> bool {
+        self.rpc_code() == Some(OaspErrorCode::PreemptedUnrecoverable)
     }
 
     pub fn is_context_length_exceeded(&self) -> bool {

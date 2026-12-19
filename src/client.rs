@@ -12,7 +12,7 @@ use crate::transport::{OaspEndpoint, connect_frames};
 use futures::{SinkExt, Stream, StreamExt};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -27,6 +27,10 @@ enum PendingRpc {
     ),
 }
 
+const MAX_EARLY_EVENTS_PER_TASK: usize = 4096;
+const MAX_EARLY_TASKS: usize = 64;
+const MAX_CLOSED_TASKS: usize = 512;
+
 enum OutboundCmd {
     Rpc {
         id: u64,
@@ -35,6 +39,9 @@ enum OutboundCmd {
     },
     Notify {
         frame: String,
+    },
+    CancelPending {
+        id: u64,
     },
     Close,
 }
@@ -144,6 +151,21 @@ impl OaspClient {
             let mut task_streams: HashMap<String, mpsc::UnboundedSender<TaskEvent>> =
                 HashMap::new();
             let mut early_events: HashMap<String, VecDeque<TaskEvent>> = HashMap::new();
+            let mut early_order: VecDeque<String> = VecDeque::new();
+            let mut closed_tasks: HashSet<String> = HashSet::new();
+            let mut closed_order: VecDeque<String> = VecDeque::new();
+
+            let mark_closed =
+                |tid: String, closed_set: &mut HashSet<String>, closed_q: &mut VecDeque<String>| {
+                    if closed_set.insert(tid.clone()) {
+                        closed_q.push_back(tid);
+                        while closed_q.len() > MAX_CLOSED_TASKS {
+                            if let Some(old) = closed_q.pop_front() {
+                                closed_set.remove(&old);
+                            }
+                        }
+                    }
+                };
 
             loop {
                 tokio::select! {
@@ -161,6 +183,9 @@ impl OaspClient {
                                     tracing::debug!(error = %e, "OASP notify send failed");
                                     break;
                                 }
+                            }
+                            Some(OutboundCmd::CancelPending { id }) => {
+                                pending.remove(&id);
                             }
                             Some(OutboundCmd::Close) | None => {
                                 let _ = sink.close().await;
@@ -203,8 +228,11 @@ impl OaspClient {
                                     PendingRpc::Standard(tx) => { let _ = tx.send(Ok(res)); }
                                     PendingRpc::TaskStream(tx) => {
                                         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+                                        let mut registered_tid: Option<String> = None;
                                         if let Some(tid) = res.get("task_id").and_then(Value::as_str) {
+                                            closed_tasks.remove(tid);
                                             if let Some(mut buffered) = early_events.remove(tid) {
+                                                early_order.retain(|k| k != tid);
                                                 let mut finished = false;
                                                 while let Some(ev) = buffered.pop_front() {
                                                     if ev.is_terminal() {
@@ -214,12 +242,25 @@ impl OaspClient {
                                                 }
                                                 if !finished {
                                                     task_streams.insert(tid.to_string(), ev_tx);
+                                                    registered_tid = Some(tid.to_string());
+                                                } else {
+                                                    mark_closed(
+                                                        tid.to_string(),
+                                                        &mut closed_tasks,
+                                                        &mut closed_order,
+                                                    );
                                                 }
                                             } else {
                                                 task_streams.insert(tid.to_string(), ev_tx);
+                                                registered_tid = Some(tid.to_string());
                                             }
                                         }
-                                        let _ = tx.send(Ok((res, ev_rx)));
+                                        if tx.send(Ok((res, ev_rx))).is_err()
+                                            && let Some(tid) = registered_tid
+                                        {
+                                            task_streams.remove(&tid);
+                                            mark_closed(tid, &mut closed_tasks, &mut closed_order);
+                                        }
                                     }
                                 }
                             }
@@ -239,12 +280,30 @@ impl OaspClient {
                                             let send_ok = tx.send(ev).is_ok();
                                             if terminal || !send_ok {
                                                 task_streams.remove(&tid);
+                                                mark_closed(tid, &mut closed_tasks, &mut closed_order);
                                             }
-                                        } else if !tid.is_empty() {
+                                        } else if !tid.is_empty() && !closed_tasks.contains(&tid) {
+                                            if !early_events.contains_key(&tid) {
+                                                while early_events.len() >= MAX_EARLY_TASKS
+                                                    && let Some(old_tid) = early_order.pop_front()
+                                                {
+                                                    early_events.remove(&old_tid);
+                                                }
+                                                early_order.push_back(tid.clone());
+                                            }
                                             let q = early_events.entry(tid).or_default();
-                                            if q.len() < 256 {
-                                                q.push_back(ev);
+                                            if q.len() >= MAX_EARLY_EVENTS_PER_TASK {
+                                                // Never drop terminal events when early buffer is full:
+                                                // evict the oldest non-terminal event instead.
+                                                if let Some(pos) =
+                                                    q.iter().position(|e| !e.is_terminal())
+                                                {
+                                                    q.remove(pos);
+                                                } else {
+                                                    q.pop_front();
+                                                }
                                             }
+                                            q.push_back(ev);
                                         }
                                     }
                                     Err(e) => {
@@ -362,7 +421,10 @@ impl OaspClient {
             Ok(Ok(Ok(val))) => Ok(val),
             Ok(Ok(Err(rpc_err))) => Err(OaspError::Rpc(rpc_err)),
             Ok(Err(_)) => Err(OaspError::Closed),
-            Err(_) => Err(OaspError::Timeout),
+            Err(_) => {
+                let _ = cmd_tx.send(OutboundCmd::CancelPending { id });
+                Err(OaspError::Timeout)
+            }
         }
     }
 
@@ -405,7 +467,10 @@ impl OaspClient {
             Ok(Ok(Ok((val, ev_rx)))) => Ok((serde_json::from_value(val)?, ev_rx)),
             Ok(Ok(Err(rpc_err))) => Err(OaspError::Rpc(rpc_err)),
             Ok(Err(_)) => Err(OaspError::Closed),
-            Err(_) => Err(OaspError::Timeout),
+            Err(_) => {
+                let _ = self.inner.cmd_tx.send(OutboundCmd::CancelPending { id });
+                Err(OaspError::Timeout)
+            }
         }
     }
 

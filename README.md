@@ -12,9 +12,9 @@ Standalone async Rust client SDK for the **Open Agentic Session Protocol (`OASP/
   - **Session & Telemetry:** `oasp/hello`, `engine/state.get`, periodic `engine/state` push stream, `kv/residency` push stream
   - **Context Tree:** `ctx.fork`, `ctx.inspect`, `ctx.pin`, `ctx.unpin`, `ctx.hint` (both RPC and zero-RTT fire-and-forget notification), `ctx.drop` (single or `cascade: true`)
   - **Tasks & Scheduling:** `task.submit`, `task.reprioritize`, `task.cancel`, `task.attach`, atomic subscribe-on-ack `task/event` streams (`task.queued`, `task.prefilling`, `task.delta`, `task.preempted`, `task.completed`, `task.failed`, `task.cancelled`, `task.deadline_missed`)
-  - **Groups:** `group.create` (`all` / `first_n` / `best_effort`), `group.seal`, `group.status`, `group.cancel`, `group/event` push stream
-- **Multiplexed Full-Duplex Client:** Concurrent tasks, parallel group fan-outs, and control RPCs share one persistent connection with zero lost-event race.
-- **Typed Error Codes:** All JSON-RPC & OASP error codes (`-32700..-32603`, `-32000`, `-32003`, `-32010..-32014`, `-32020`, `-32022`, `-32030`) including `-32013` replay bounds extraction, canonical `-32022` `context_window_exceeded` (with `-32015` legacy alias via `TaskEvent::is_context_length_exceeded()`), and lenient numeric/symbolic `task.failed` code decoding.
+  - **Groups:** `group.create` (`all` / `quorum(k)` / `race`), `group.seal`, `group.status`, `group.cancel`, `group/event` push stream
+- **Multiplexed Full-Duplex Client:** Concurrent tasks, parallel group fan-outs, and control RPCs share one persistent `TCP_NODELAY` connection with active Ping/Pong heartbeats, prompt Close handling, and zero lost-event race.
+- **Typed Error Codes & Truncation Semantics:** Full OASP-SPEC-1.0-DRAFT §13 error codes (`-32700..-32603`, `-32000`, `-32003`, `-32010..-32014`, `-32020`, `-32021` `overloaded_shed`, `-32022` `context_window_exceeded` + `-32015` compat alias, `-32030`, `-32031` `constraint_invalid`, `-32040` `preempted_unrecoverable`), typed `TaskEvent::is_incomplete()` / `is_max_output_tokens()` (`incomplete_details`), `ModelInfo.max_output_tokens`, and lenient numeric/symbolic `task.failed` code decoding.
 - **Zero `unsafe` code** (`unsafe_code = "deny"`).
 
 ## Installation
@@ -77,7 +77,7 @@ use serde_json::json;
 let root = client.ctx_fork(CtxForkParams {
     model: Some(model.clone()),
     instructions: Some("Shared system prompt...".into()),
-    delta: Some(json!("Shared context payload")),
+    items: Some(vec![json!({"role": "user", "content": "Shared context payload"})]),
     ..Default::default()
 }).await?;
 

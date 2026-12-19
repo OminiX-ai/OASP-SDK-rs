@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
+use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, HeaderName, HeaderValue};
@@ -155,6 +157,50 @@ fn normalize_ws_url(raw: &str) -> Result<String> {
 pub(crate) type FrameSink = Pin<Box<dyn Sink<String, Error = OaspError> + Send>>;
 pub(crate) type FrameStream = Pin<Box<dyn Stream<Item = Result<String>> + Send>>;
 
+struct WsFrameSink {
+    tx: mpsc::UnboundedSender<WsMessage>,
+    closing: bool,
+}
+
+impl Sink<String> for WsFrameSink {
+    type Error = OaspError;
+
+    fn poll_ready(
+        self: Pin<&mut Self>,
+        _cx: &mut TaskContext<'_>,
+    ) -> Poll<std::result::Result<(), Self::Error>> {
+        if self.tx.is_closed() {
+            Poll::Ready(Err(OaspError::Closed))
+        } else {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn start_send(self: Pin<&mut Self>, item: String) -> std::result::Result<(), Self::Error> {
+        self.tx
+            .send(WsMessage::Text(item.into()))
+            .map_err(|_| OaspError::Closed)
+    }
+
+    fn poll_flush(
+        self: Pin<&mut Self>,
+        _cx: &mut TaskContext<'_>,
+    ) -> Poll<std::result::Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(
+        mut self: Pin<&mut Self>,
+        _cx: &mut TaskContext<'_>,
+    ) -> Poll<std::result::Result<(), Self::Error>> {
+        if !self.closing {
+            self.closing = true;
+            let _ = self.tx.send(WsMessage::Close(None));
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
 pub(crate) async fn connect_frames(endpoint: &OaspEndpoint) -> Result<(FrameSink, FrameStream)> {
     match endpoint {
         OaspEndpoint::WebSocket {
@@ -187,42 +233,75 @@ pub(crate) async fn connect_frames(endpoint: &OaspEndpoint) -> Result<(FrameSink
                 req.headers_mut().insert(name, val);
             }
 
-            let (ws_stream, _resp) =
-                tokio_tungstenite::connect_async(req)
-                    .await
-                    .map_err(|e| match e {
-                        tokio_tungstenite::tungstenite::Error::Http(resp) => {
-                            let status = resp.status().as_u16();
-                            let body = resp
-                                .body()
-                                .as_deref()
-                                .map(|b| String::from_utf8_lossy(b).into_owned())
-                                .unwrap_or_default();
-                            OaspError::HttpStatus { status, body }
-                        }
-                        other => OaspError::Transport(other.to_string()),
-                    })?;
-
-            let (ws_sink, ws_rx) = ws_stream.split();
-            let sink: FrameSink = Box::pin(
-                ws_sink
-                    .sink_map_err(|e| OaspError::Transport(e.to_string()))
-                    .with(|text: String| async move {
-                        Ok::<WsMessage, OaspError>(WsMessage::Text(text.into()))
-                    }),
-            );
-
-            let stream: FrameStream = Box::pin(ws_rx.filter_map(|item| async move {
-                match item {
-                    Ok(WsMessage::Text(txt)) => Some(Ok(txt.to_string())),
-                    Ok(WsMessage::Binary(bin)) => {
-                        Some(Ok(String::from_utf8_lossy(&bin).into_owned()))
+            // ADR 0003 §2: persistent WebSocket with `TCP_NODELAY` (`disable_nagle = true`).
+            let (ws_stream, _resp) = tokio_tungstenite::connect_async_with_config(req, None, true)
+                .await
+                .map_err(|e| match e {
+                    tokio_tungstenite::tungstenite::Error::Http(resp) => {
+                        let status = resp.status().as_u16();
+                        let body = resp
+                            .body()
+                            .as_deref()
+                            .map(|b| String::from_utf8_lossy(b).into_owned())
+                            .unwrap_or_default();
+                        OaspError::HttpStatus { status, body }
                     }
-                    Ok(WsMessage::Close(_)) => None,
-                    Ok(WsMessage::Ping(_) | WsMessage::Pong(_) | WsMessage::Frame(_)) => None,
-                    Err(e) => Some(Err(OaspError::Transport(e.to_string()))),
+                    other => OaspError::Transport(other.to_string()),
+                })?;
+
+            let (mut ws_sink, ws_rx) = ws_stream.split();
+            let (ws_tx, mut ws_out_rx) = mpsc::unbounded_channel::<WsMessage>();
+            tokio::spawn(async move {
+                while let Some(msg) = ws_out_rx.recv().await {
+                    let is_close = matches!(msg, WsMessage::Close(_));
+                    if ws_sink.send(msg).await.is_err() || is_close {
+                        break;
+                    }
                 }
-            }));
+                let _ = ws_sink.close().await;
+            });
+
+            let pong_tx = ws_tx.clone();
+            let sink: FrameSink = Box::pin(WsFrameSink {
+                tx: ws_tx,
+                closing: false,
+            });
+
+            // Terminate cleanly on `WsMessage::Close` and answer server `Ping` heartbeats
+            // immediately through the outbound writer task even while no client RPCs are sent.
+            let stream: FrameStream = Box::pin(futures::stream::unfold(
+                (ws_rx, pong_tx, false),
+                |(mut rx, pong_tx, ended)| async move {
+                    if ended {
+                        return None;
+                    }
+                    loop {
+                        match rx.next().await {
+                            Some(Ok(WsMessage::Text(txt))) => {
+                                return Some((Ok(txt.to_string()), (rx, pong_tx, false)));
+                            }
+                            Some(Ok(WsMessage::Binary(bin))) => {
+                                return Some((
+                                    Ok(String::from_utf8_lossy(&bin).into_owned()),
+                                    (rx, pong_tx, false),
+                                ));
+                            }
+                            Some(Ok(WsMessage::Ping(payload))) => {
+                                let _ = pong_tx.send(WsMessage::Pong(payload));
+                                continue;
+                            }
+                            Some(Ok(WsMessage::Pong(_) | WsMessage::Frame(_))) => continue,
+                            Some(Ok(WsMessage::Close(_))) | None => return None,
+                            Some(Err(e)) => {
+                                return Some((
+                                    Err(OaspError::Transport(e.to_string())),
+                                    (rx, pong_tx, true),
+                                ));
+                            }
+                        }
+                    }
+                },
+            ));
             Ok((sink, stream))
         }
         #[cfg(unix)]
@@ -294,6 +373,8 @@ pub struct HealthResponse {
 pub struct HttpModelEntry {
     pub id: String,
     #[serde(default)]
+    pub context_window: Option<u64>,
+    #[serde(default)]
     pub max_model_len: Option<u64>,
     #[serde(default)]
     pub context_length: Option<u64>,
@@ -303,6 +384,15 @@ pub struct HttpModelEntry {
     pub loaded: Option<bool>,
     #[serde(default)]
     pub endpoints: Vec<String>,
+}
+
+impl HttpModelEntry {
+    /// Return the discovered model context window (`context_window` → `max_model_len` → `context_length`).
+    pub fn effective_context_window(&self) -> Option<u64> {
+        self.context_window
+            .or(self.max_model_len)
+            .or(self.context_length)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
