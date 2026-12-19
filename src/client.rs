@@ -68,6 +68,7 @@ pub struct TaskStream {
     task_id: String,
     rx: mpsc::UnboundedReceiver<TaskEvent>,
     cmd_tx: mpsc::UnboundedSender<OutboundCmd>,
+    last_seq: u64,
     ended: bool,
 }
 
@@ -80,8 +81,15 @@ impl TaskStream {
         let ev = self.rx.recv().await;
         match &ev {
             None => self.ended = true,
-            Some(e) if e.is_terminal() => self.ended = true,
-            Some(_) => {}
+            Some(e) => {
+                let stale = e.seq > 0 && e.seq <= self.last_seq;
+                if e.seq > self.last_seq {
+                    self.last_seq = e.seq;
+                }
+                if !stale && e.is_terminal() {
+                    self.ended = true;
+                }
+            }
         }
         ev
     }
@@ -90,7 +98,7 @@ impl TaskStream {
     /// `task.cancelled`, or `task.deadline_missed`) arrives.
     pub async fn wait_terminal(&mut self) -> Result<TaskEvent> {
         while let Some(ev) = self.next_event().await {
-            if ev.is_terminal() {
+            if self.ended && ev.is_terminal() {
                 return Ok(ev);
             }
         }
@@ -106,8 +114,15 @@ impl Stream for TaskStream {
         if let Poll::Ready(ref item) = poll {
             match item {
                 None => self.ended = true,
-                Some(e) if e.is_terminal() => self.ended = true,
-                Some(_) => {}
+                Some(e) => {
+                    let stale = e.seq > 0 && e.seq <= self.last_seq;
+                    if e.seq > self.last_seq {
+                        self.last_seq = e.seq;
+                    }
+                    if !stale && e.is_terminal() {
+                        self.ended = true;
+                    }
+                }
             }
         }
         poll
@@ -196,7 +211,7 @@ impl OaspClient {
         tokio::spawn(async move {
             let mut pending: HashMap<u64, PendingRpc> = HashMap::new();
             let mut abandoned_submits: HashSet<u64> = HashSet::new();
-            let mut task_streams: HashMap<String, mpsc::UnboundedSender<TaskEvent>> =
+            let mut task_streams: HashMap<String, (mpsc::UnboundedSender<TaskEvent>, u64)> =
                 HashMap::new();
             let mut early_events: HashMap<String, VecDeque<TaskEvent>> = HashMap::new();
             let mut early_order: VecDeque<String> = VecDeque::new();
@@ -231,17 +246,22 @@ impl OaspClient {
                                 // replayed events arriving ahead of the RPC reply are never dropped.
                                 closed_tasks.remove(&task_id);
                                 let mut finished = false;
+                                let mut max_seq = 0u64;
                                 if let Some(mut buffered) = early_events.remove(&task_id) {
                                     early_order.retain(|k| k != &task_id);
                                     while let Some(ev) = buffered.pop_front() {
-                                        if ev.is_terminal() {
+                                        let stale = ev.seq > 0 && ev.seq <= max_seq;
+                                        if ev.seq > max_seq {
+                                            max_seq = ev.seq;
+                                        }
+                                        if !stale && ev.is_terminal() {
                                             finished = true;
                                         }
                                         let _ = ev_tx.send(ev);
                                     }
                                 }
                                 if !finished {
-                                    task_streams.insert(task_id.clone(), ev_tx);
+                                    task_streams.insert(task_id.clone(), (ev_tx, max_seq));
                                 } else {
                                     mark_closed(task_id.clone(), &mut closed_tasks, &mut closed_order);
                                 }
@@ -350,14 +370,19 @@ impl OaspClient {
                                             if let Some(mut buffered) = early_events.remove(tid) {
                                                 early_order.retain(|k| k != tid);
                                                 let mut finished = false;
+                                                let mut max_seq = 0u64;
                                                 while let Some(ev) = buffered.pop_front() {
-                                                    if ev.is_terminal() {
+                                                    let stale = ev.seq > 0 && ev.seq <= max_seq;
+                                                    if ev.seq > max_seq {
+                                                        max_seq = ev.seq;
+                                                    }
+                                                    if !stale && ev.is_terminal() {
                                                         finished = true;
                                                     }
                                                     let _ = ev_tx.send(ev);
                                                 }
                                                 if !finished {
-                                                    task_streams.insert(tid.clone(), ev_tx);
+                                                    task_streams.insert(tid.clone(), (ev_tx, max_seq));
                                                     registered_tid = Some(tid.clone());
                                                 } else {
                                                     mark_closed(
@@ -367,7 +392,7 @@ impl OaspClient {
                                                     );
                                                 }
                                             } else {
-                                                task_streams.insert(tid.clone(), ev_tx);
+                                                task_streams.insert(tid.clone(), (ev_tx, 0));
                                                 registered_tid = Some(tid.clone());
                                             }
                                         }
@@ -399,9 +424,13 @@ impl OaspClient {
                                     Ok(ev) => {
                                         let tid = ev.task_id.clone();
                                         let terminal = ev.is_terminal();
-                                        if let Some(tx) = task_streams.get(&tid) {
+                                        if let Some((tx, max_seq)) = task_streams.get_mut(&tid) {
+                                            let stale = ev.seq > 0 && ev.seq <= *max_seq;
+                                            if ev.seq > *max_seq {
+                                                *max_seq = ev.seq;
+                                            }
                                             let send_ok = tx.send(ev).is_ok();
-                                            if terminal || !send_ok {
+                                            if (!stale && terminal) || !send_ok {
                                                 task_streams.remove(&tid);
                                                 mark_closed(tid, &mut closed_tasks, &mut closed_order);
                                             }
@@ -684,6 +713,7 @@ impl OaspClient {
                 task_id,
                 rx,
                 cmd_tx: self.inner.cmd_tx.clone(),
+                last_seq: 0,
                 ended: false,
             },
         })
@@ -753,6 +783,7 @@ impl OaspClient {
                 task_id: tid,
                 rx: ev_rx,
                 cmd_tx: self.inner.cmd_tx.clone(),
+                last_seq: after_seq,
                 ended: false,
             },
         })
