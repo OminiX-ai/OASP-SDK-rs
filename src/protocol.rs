@@ -762,6 +762,8 @@ pub struct TaskTiming {
     pub decode_ms: u64,
     #[serde(default)]
     pub tok_per_s: f64,
+    #[serde(flatten, default, skip_serializing_if = "HashMap::is_empty")]
+    pub extra: HashMap<String, Value>,
 }
 
 /// Structured reason attached to `task.completed` events whose `status` is `"incomplete"`
