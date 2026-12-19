@@ -1,9 +1,11 @@
 //! OASP/1.0-draft endpoint resolution, WebSocket/UDS framing, and HTTP telemetry helpers.
 
 use crate::error::{OaspError, Result};
+#[cfg(feature = "http")]
 use crate::protocol::{EngineState, OaspKvStatsResponse};
 use futures::{Sink, SinkExt, Stream, StreamExt};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "http")]
 use serde_json::Value;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -13,6 +15,24 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, HeaderName, HeaderValue};
+
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn redact_url(raw: &str) -> String {
+    match url::Url::parse(raw) {
+        Ok(mut parsed) => {
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                let _ = parsed.set_username("");
+                let _ = parsed.set_password(None);
+            }
+            if parsed.query().is_some() {
+                parsed.set_query(None);
+            }
+            parsed.into()
+        }
+        Err(_) => "<invalid-url>".to_string(),
+    }
+}
 
 /// Connection target for an OASP server.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -122,7 +142,7 @@ fn expand_tilde(path: &str) -> PathBuf {
 
 fn normalize_ws_url(raw: &str) -> Result<String> {
     let mut parsed = url::Url::parse(raw)
-        .map_err(|e| OaspError::Protocol(format!("invalid URL '{raw}': {e}")))?;
+        .map_err(|e| OaspError::Protocol(format!("invalid URL '{}': {e}", redact_url(raw))))?;
     let ws_scheme = match parsed.scheme() {
         "http" => "ws",
         "https" => "wss",
@@ -134,9 +154,12 @@ fn normalize_ws_url(raw: &str) -> Result<String> {
             )));
         }
     };
-    parsed
-        .set_scheme(ws_scheme)
-        .map_err(|_| OaspError::Protocol(format!("failed to convert scheme for '{raw}'")))?;
+    parsed.set_scheme(ws_scheme).map_err(|_| {
+        OaspError::Protocol(format!(
+            "failed to convert scheme for '{}'",
+            redact_url(raw)
+        ))
+    })?;
     let path = parsed.path().trim_end_matches('/');
     if path.is_empty() || path == "/v1" {
         parsed.set_path("/v1/oasp/ws");
@@ -209,10 +232,9 @@ pub(crate) async fn connect_frames(endpoint: &OaspEndpoint) -> Result<(FrameSink
             principal,
             max_priority,
         } => {
-            let mut req = url
-                .as_str()
-                .into_client_request()
-                .map_err(|e| OaspError::Protocol(format!("invalid WS request '{url}': {e}")))?;
+            let mut req = url.as_str().into_client_request().map_err(|e| {
+                OaspError::Protocol(format!("invalid WS request '{}': {e}", redact_url(url)))
+            })?;
             if let Some(key) = api_key {
                 let val = HeaderValue::from_str(&format!("Bearer {key}")).map_err(|e| {
                     OaspError::Protocol(format!("invalid Authorization header: {e}"))
@@ -254,11 +276,12 @@ pub(crate) async fn connect_frames(endpoint: &OaspEndpoint) -> Result<(FrameSink
             tokio::spawn(async move {
                 while let Some(msg) = ws_out_rx.recv().await {
                     let is_close = matches!(msg, WsMessage::Close(_));
-                    if ws_sink.send(msg).await.is_err() || is_close {
+                    let sent = tokio::time::timeout(WS_WRITE_TIMEOUT, ws_sink.send(msg)).await;
+                    if !matches!(sent, Ok(Ok(()))) || is_close {
                         break;
                     }
                 }
-                let _ = ws_sink.close().await;
+                let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, ws_sink.close()).await;
             });
 
             let pong_tx = ws_tx.clone();
@@ -402,6 +425,7 @@ pub struct HttpModelsResponse {
 }
 
 /// Lightweight HTTP helper for OASP REST endpoints (`/health`, `/v1/models`, `/v1/oasp/state`).
+#[cfg(feature = "http")]
 #[derive(Clone)]
 pub struct OaspHttpClient {
     origin: String,
@@ -409,6 +433,7 @@ pub struct OaspHttpClient {
     http: reqwest::Client,
 }
 
+#[cfg(feature = "http")]
 impl OaspHttpClient {
     pub fn new(origin: impl Into<String>, api_key: Option<String>) -> Result<Self> {
         let http = reqwest::Client::builder()

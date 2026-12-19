@@ -27,6 +27,6 @@ pub use protocol::{
     TaskReprioritizeResult, TaskSubmitParams, TaskSubmitResult, TaskTiming, TaskUsage,
     TelemetryConfig, WarmMode, WorkloadClass,
 };
-pub use transport::{
-    HealthResponse, HttpModelEntry, HttpModelsResponse, OaspEndpoint, OaspHttpClient,
-};
+#[cfg(feature = "http")]
+pub use transport::OaspHttpClient;
+pub use transport::{HealthResponse, HttpModelEntry, HttpModelsResponse, OaspEndpoint};

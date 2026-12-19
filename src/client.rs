@@ -25,6 +25,10 @@ enum PendingRpc {
     TaskStream(
         oneshot::Sender<std::result::Result<(Value, mpsc::UnboundedReceiver<TaskEvent>), RpcError>>,
     ),
+    Attach {
+        task_id: String,
+        tx: oneshot::Sender<std::result::Result<Value, RpcError>>,
+    },
 }
 
 const MAX_EARLY_EVENTS_PER_TASK: usize = 4096;
@@ -37,11 +41,24 @@ enum OutboundCmd {
         frame: String,
         pending: PendingRpc,
     },
+    Attach {
+        id: u64,
+        task_id: String,
+        frame: String,
+        ev_tx: mpsc::UnboundedSender<TaskEvent>,
+        reply_tx: oneshot::Sender<std::result::Result<Value, RpcError>>,
+    },
     Notify {
         frame: String,
     },
     CancelPending {
         id: u64,
+    },
+    AbandonSubmit {
+        id: u64,
+    },
+    Unsubscribe {
+        task_id: String,
     },
     Close,
 }
@@ -50,6 +67,8 @@ enum OutboundCmd {
 pub struct TaskStream {
     task_id: String,
     rx: mpsc::UnboundedReceiver<TaskEvent>,
+    cmd_tx: mpsc::UnboundedSender<OutboundCmd>,
+    ended: bool,
 }
 
 impl TaskStream {
@@ -58,13 +77,19 @@ impl TaskStream {
     }
 
     pub async fn next_event(&mut self) -> Option<TaskEvent> {
-        self.rx.recv().await
+        let ev = self.rx.recv().await;
+        match &ev {
+            None => self.ended = true,
+            Some(e) if e.is_terminal() => self.ended = true,
+            Some(_) => {}
+        }
+        ev
     }
 
     /// Drain events until the terminal event (`task.completed`, `task.failed`,
     /// `task.cancelled`, or `task.deadline_missed`) arrives.
     pub async fn wait_terminal(&mut self) -> Result<TaskEvent> {
-        while let Some(ev) = self.rx.recv().await {
+        while let Some(ev) = self.next_event().await {
             if ev.is_terminal() {
                 return Ok(ev);
             }
@@ -77,7 +102,25 @@ impl Stream for TaskStream {
     type Item = TaskEvent;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
-        self.rx.poll_recv(cx)
+        let poll = self.rx.poll_recv(cx);
+        if let Poll::Ready(ref item) = poll {
+            match item {
+                None => self.ended = true,
+                Some(e) if e.is_terminal() => self.ended = true,
+                Some(_) => {}
+            }
+        }
+        poll
+    }
+}
+
+impl Drop for TaskStream {
+    fn drop(&mut self) {
+        if !self.ended && !self.task_id.is_empty() {
+            let _ = self.cmd_tx.send(OutboundCmd::Unsubscribe {
+                task_id: self.task_id.clone(),
+            });
+        }
     }
 }
 
@@ -134,7 +177,11 @@ impl OaspClient {
         hello_params: HelloParams,
         rpc_timeout: Duration,
     ) -> Result<Self> {
-        let (mut sink, mut stream) = connect_frames(&endpoint).await?;
+        let connect_timeout = rpc_timeout.min(Duration::from_secs(20));
+        let (mut sink, mut stream) =
+            tokio::time::timeout(connect_timeout, connect_frames(&endpoint))
+                .await
+                .map_err(|_| OaspError::Timeout)??;
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<OutboundCmd>();
         let (engine_state_tx, _) = broadcast::channel::<EngineState>(64);
         let (group_event_tx, _) = broadcast::channel::<GroupEvent>(128);
@@ -148,6 +195,7 @@ impl OaspClient {
 
         tokio::spawn(async move {
             let mut pending: HashMap<u64, PendingRpc> = HashMap::new();
+            let mut abandoned_submits: HashSet<u64> = HashSet::new();
             let mut task_streams: HashMap<String, mpsc::UnboundedSender<TaskEvent>> =
                 HashMap::new();
             let mut early_events: HashMap<String, VecDeque<TaskEvent>> = HashMap::new();
@@ -178,6 +226,32 @@ impl OaspClient {
                                     break;
                                 }
                             }
+                            Some(OutboundCmd::Attach { id, task_id, frame, ev_tx, reply_tx }) => {
+                                // Pre-register task stream before sending `task.attach` so
+                                // replayed events arriving ahead of the RPC reply are never dropped.
+                                closed_tasks.remove(&task_id);
+                                let mut finished = false;
+                                if let Some(mut buffered) = early_events.remove(&task_id) {
+                                    early_order.retain(|k| k != &task_id);
+                                    while let Some(ev) = buffered.pop_front() {
+                                        if ev.is_terminal() {
+                                            finished = true;
+                                        }
+                                        let _ = ev_tx.send(ev);
+                                    }
+                                }
+                                if !finished {
+                                    task_streams.insert(task_id.clone(), ev_tx);
+                                } else {
+                                    mark_closed(task_id.clone(), &mut closed_tasks, &mut closed_order);
+                                }
+                                pending.insert(id, PendingRpc::Attach { task_id: task_id.clone(), tx: reply_tx });
+                                if let Err(e) = sink.send(frame).await {
+                                    task_streams.remove(&task_id);
+                                    tracing::debug!(error = %e, "OASP attach send failed");
+                                    break;
+                                }
+                            }
                             Some(OutboundCmd::Notify { frame }) => {
                                 if let Err(e) = sink.send(frame).await {
                                     tracing::debug!(error = %e, "OASP notify send failed");
@@ -185,7 +259,17 @@ impl OaspClient {
                                 }
                             }
                             Some(OutboundCmd::CancelPending { id }) => {
-                                pending.remove(&id);
+                                if let Some(PendingRpc::Attach { task_id, .. }) = pending.remove(&id) {
+                                    task_streams.remove(&task_id);
+                                }
+                            }
+                            Some(OutboundCmd::AbandonSubmit { id }) => {
+                                if matches!(pending.remove(&id), Some(PendingRpc::TaskStream(_))) {
+                                    abandoned_submits.insert(id);
+                                }
+                            }
+                            Some(OutboundCmd::Unsubscribe { task_id }) => {
+                                task_streams.remove(&task_id);
                             }
                             Some(OutboundCmd::Close) | None => {
                                 let _ = sink.close().await;
@@ -209,6 +293,24 @@ impl OaspClient {
 
                         if let Some(id) = val.get("id").and_then(Value::as_u64) {
                             let Some(waiter) = pending.remove(&id) else {
+                                // Caller dropped/timed out a `task.submit` before its reply arrived:
+                                // cancel the orphaned server task as soon as the reply names it.
+                                if abandoned_submits.remove(&id)
+                                    && val.get("error").is_none()
+                                    && let Some(tid) = val
+                                        .get("result")
+                                        .and_then(|r| r.get("task_id"))
+                                        .and_then(Value::as_str)
+                                        .filter(|t| !t.is_empty())
+                                {
+                                    let cancel_frame = json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "task.cancel",
+                                        "params": { "task_id": tid, "reason": "caller_abandoned" },
+                                    })
+                                    .to_string();
+                                    let _ = sink.send(cancel_frame).await;
+                                }
                                 continue;
                             };
                             if let Some(err_val) = val.get("error") {
@@ -221,15 +323,29 @@ impl OaspClient {
                                 match waiter {
                                     PendingRpc::Standard(tx) => { let _ = tx.send(Err(rpc_err)); }
                                     PendingRpc::TaskStream(tx) => { let _ = tx.send(Err(rpc_err)); }
+                                    PendingRpc::Attach { task_id, tx } => {
+                                        task_streams.remove(&task_id);
+                                        let _ = tx.send(Err(rpc_err));
+                                    }
                                 }
                             } else {
                                 let res = val.get("result").cloned().unwrap_or(Value::Null);
                                 match waiter {
                                     PendingRpc::Standard(tx) => { let _ = tx.send(Ok(res)); }
+                                    PendingRpc::Attach { task_id, tx } => {
+                                        if tx.send(Ok(res)).is_err() {
+                                            task_streams.remove(&task_id);
+                                        }
+                                    }
                                     PendingRpc::TaskStream(tx) => {
                                         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
                                         let mut registered_tid: Option<String> = None;
-                                        if let Some(tid) = res.get("task_id").and_then(Value::as_str) {
+                                        let named_tid = res
+                                            .get("task_id")
+                                            .and_then(Value::as_str)
+                                            .filter(|t| !t.is_empty())
+                                            .map(ToOwned::to_owned);
+                                        if let Some(ref tid) = named_tid {
                                             closed_tasks.remove(tid);
                                             if let Some(mut buffered) = early_events.remove(tid) {
                                                 early_order.retain(|k| k != tid);
@@ -241,25 +357,32 @@ impl OaspClient {
                                                     let _ = ev_tx.send(ev);
                                                 }
                                                 if !finished {
-                                                    task_streams.insert(tid.to_string(), ev_tx);
-                                                    registered_tid = Some(tid.to_string());
+                                                    task_streams.insert(tid.clone(), ev_tx);
+                                                    registered_tid = Some(tid.clone());
                                                 } else {
                                                     mark_closed(
-                                                        tid.to_string(),
+                                                        tid.clone(),
                                                         &mut closed_tasks,
                                                         &mut closed_order,
                                                     );
                                                 }
                                             } else {
-                                                task_streams.insert(tid.to_string(), ev_tx);
-                                                registered_tid = Some(tid.to_string());
+                                                task_streams.insert(tid.clone(), ev_tx);
+                                                registered_tid = Some(tid.clone());
                                             }
                                         }
                                         if tx.send(Ok((res, ev_rx))).is_err()
                                             && let Some(tid) = registered_tid
                                         {
                                             task_streams.remove(&tid);
-                                            mark_closed(tid, &mut closed_tasks, &mut closed_order);
+                                            mark_closed(tid.clone(), &mut closed_tasks, &mut closed_order);
+                                            let cancel_frame = json!({
+                                                "jsonrpc": "2.0",
+                                                "method": "task.cancel",
+                                                "params": { "task_id": tid, "reason": "caller_abandoned" },
+                                            })
+                                            .to_string();
+                                            let _ = sink.send(cancel_frame).await;
                                         }
                                     }
                                 }
@@ -446,6 +569,18 @@ impl OaspClient {
         method: &str,
         params: Value,
     ) -> Result<(T, mpsc::UnboundedReceiver<TaskEvent>)> {
+        struct SubmitWaiter<'a> {
+            cmd_tx: &'a mpsc::UnboundedSender<OutboundCmd>,
+            id: u64,
+            settled: bool,
+        }
+        impl Drop for SubmitWaiter<'_> {
+            fn drop(&mut self) {
+                if !self.settled {
+                    let _ = self.cmd_tx.send(OutboundCmd::AbandonSubmit { id: self.id });
+                }
+            }
+        }
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let frame = json!({
             "jsonrpc": "2.0",
@@ -463,14 +598,26 @@ impl OaspClient {
                 pending: PendingRpc::TaskStream(tx),
             })
             .map_err(|_| OaspError::Closed)?;
-        match tokio::time::timeout(self.inner.rpc_timeout, rx).await {
-            Ok(Ok(Ok((val, ev_rx)))) => Ok((serde_json::from_value(val)?, ev_rx)),
-            Ok(Ok(Err(rpc_err))) => Err(OaspError::Rpc(rpc_err)),
-            Ok(Err(_)) => Err(OaspError::Closed),
-            Err(_) => {
-                let _ = self.inner.cmd_tx.send(OutboundCmd::CancelPending { id });
-                Err(OaspError::Timeout)
+        let mut waiter = SubmitWaiter {
+            cmd_tx: &self.inner.cmd_tx,
+            id,
+            settled: false,
+        };
+        let outcome = tokio::time::timeout(self.inner.rpc_timeout, rx).await;
+        match outcome {
+            Ok(Ok(Ok((val, ev_rx)))) => {
+                waiter.settled = true;
+                Ok((serde_json::from_value(val)?, ev_rx))
             }
+            Ok(Ok(Err(rpc_err))) => {
+                waiter.settled = true;
+                Err(OaspError::Rpc(rpc_err))
+            }
+            Ok(Err(_)) => {
+                waiter.settled = true;
+                Err(OaspError::Closed)
+            }
+            Err(_) => Err(OaspError::Timeout),
         }
     }
 
@@ -533,21 +680,81 @@ impl OaspClient {
         let task_id = submit.task_id.clone();
         Ok(TaskHandle {
             submit,
-            events: TaskStream { task_id, rx },
+            events: TaskStream {
+                task_id,
+                rx,
+                cmd_tx: self.inner.cmd_tx.clone(),
+                ended: false,
+            },
         })
     }
 
     pub async fn task_attach(&self, task_id: &str, after_seq: u64) -> Result<TaskAttachHandle> {
-        let (attach, rx): (TaskAttachResult, _) = self
-            .call_with_task_stream(
-                "task.attach",
-                json!({ "task_id": task_id, "after_seq": after_seq }),
-            )
-            .await?;
+        struct AttachWaiter<'a> {
+            cmd_tx: &'a mpsc::UnboundedSender<OutboundCmd>,
+            id: u64,
+            settled: bool,
+        }
+        impl Drop for AttachWaiter<'_> {
+            fn drop(&mut self) {
+                if !self.settled {
+                    let _ = self.cmd_tx.send(OutboundCmd::CancelPending { id: self.id });
+                }
+            }
+        }
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "task.attach",
+            "params": { "task_id": task_id, "after_seq": after_seq },
+        })
+        .to_string();
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.inner
+            .cmd_tx
+            .send(OutboundCmd::Attach {
+                id,
+                task_id: task_id.to_string(),
+                frame,
+                ev_tx,
+                reply_tx,
+            })
+            .map_err(|_| OaspError::Closed)?;
+        let mut waiter = AttachWaiter {
+            cmd_tx: &self.inner.cmd_tx,
+            id,
+            settled: false,
+        };
+        let val = match tokio::time::timeout(self.inner.rpc_timeout, reply_rx).await {
+            Ok(Ok(Ok(val))) => {
+                waiter.settled = true;
+                val
+            }
+            Ok(Ok(Err(rpc_err))) => {
+                waiter.settled = true;
+                return Err(OaspError::Rpc(rpc_err));
+            }
+            Ok(Err(_)) => {
+                waiter.settled = true;
+                return Err(OaspError::Closed);
+            }
+            Err(_) => return Err(OaspError::Timeout),
+        };
+        let mut attach: TaskAttachResult = serde_json::from_value(val)?;
+        if attach.task_id.is_empty() {
+            attach.task_id = task_id.to_string();
+        }
         let tid = attach.task_id.clone();
         Ok(TaskAttachHandle {
             attach,
-            events: TaskStream { task_id: tid, rx },
+            events: TaskStream {
+                task_id: tid,
+                rx: ev_rx,
+                cmd_tx: self.inner.cmd_tx.clone(),
+                ended: false,
+            },
         })
     }
 

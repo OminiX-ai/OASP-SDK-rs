@@ -115,6 +115,11 @@ impl RpcError {
         let latest = data.get("latest_seq")?.as_u64()?;
         Some((earliest, latest))
     }
+
+    /// For `-32021` (`OverloadedShed`), extract `retry_after_ms` if provided.
+    pub fn retry_after_ms(&self) -> Option<u64> {
+        self.data.as_ref()?.get("retry_after_ms")?.as_u64()
+    }
 }
 
 impl fmt::Display for RpcError {
@@ -206,6 +211,13 @@ impl OaspError {
     pub fn replay_bounds(&self) -> Option<(u64, u64)> {
         match self {
             Self::Rpc(e) => e.replay_bounds(),
+            _ => None,
+        }
+    }
+
+    pub fn retry_after_ms(&self) -> Option<u64> {
+        match self {
+            Self::Rpc(e) => e.retry_after_ms(),
             _ => None,
         }
     }

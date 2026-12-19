@@ -996,3 +996,158 @@ async fn websocket_ping_pong_heartbeat_close_and_early_event_burst() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn task_attach_pre_registers_early_events_and_abandoned_submit_cancels_orphan() {
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<String>();
+    let (release_submit_tx, release_submit_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let mut state = MockServerState::default();
+        let mut cancel_tx = Some(cancel_tx);
+        let mut release_submit_rx = Some(release_submit_rx);
+
+        while let Some(Ok(msg)) = ws.next().await {
+            let WsMessage::Text(txt) = msg else { continue };
+            let frame: Value = serde_json::from_str(txt.as_str()).unwrap();
+            let id = frame.get("id").cloned();
+            let method = frame["method"].as_str().unwrap_or("");
+            match method {
+                "task.attach" => {
+                    let tid = frame["params"]["task_id"].as_str().unwrap().to_string();
+                    // Emit early replayed events BEFORE the RPC reply!
+                    ws.send(WsMessage::Text(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "task/event",
+                            "params": {
+                                "type": "task.delta",
+                                "task_id": tid,
+                                "seq": 2,
+                                "kind": "text",
+                                "delta": "replayed-before-reply"
+                            }
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await
+                    .unwrap();
+                    ws.send(WsMessage::Text(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "task/event",
+                            "params": {
+                                "type": "task.completed",
+                                "task_id": tid,
+                                "seq": 3,
+                                "status": "completed"
+                            }
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await
+                    .unwrap();
+                    ws.send(WsMessage::Text(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "task_id": tid, "state": "completed", "replayed": 2 }
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await
+                    .unwrap();
+                }
+                "task.submit" => {
+                    if let Some(rx) = release_submit_rx.take() {
+                        let _ = rx.await;
+                    }
+                    ws.send(WsMessage::Text(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "task_id": "tsk_orphan_1" }
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await
+                    .unwrap();
+                }
+                "task.cancel" => {
+                    let tid = frame["params"]["task_id"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_string();
+                    if let Some(tx) = cancel_tx.take() {
+                        let _ = tx.send(tid);
+                    }
+                }
+                _ => {
+                    for r in state.handle_frame(txt.as_str()) {
+                        ws.send(WsMessage::Text(r.into())).await.unwrap();
+                    }
+                }
+            }
+        }
+    });
+
+    let ep = OaspEndpoint::parse(&format!("ws://{addr}/v1/oasp/ws"), None).unwrap();
+    let client = OaspClient::connect(ep, HelloParams::default())
+        .await
+        .unwrap();
+
+    // 1. Pre-registered task.attach receives replayed events sent before the RPC reply.
+    let mut attached = client.task_attach("tsk_early_1", 1).await.unwrap();
+    let ev1 = attached.events.next_event().await.unwrap();
+    assert_eq!(ev1.delta.as_deref(), Some("replayed-before-reply"));
+    let ev2 = attached.events.next_event().await.unwrap();
+    assert_eq!(ev2.event_type, "task.completed");
+
+    // 2. Dropping a pending task_submit triggers automatic task.cancel once the reply names it.
+    let submit_fut = client.task_submit(TaskSubmitParams {
+        delta: Some(json!("slow")),
+        generation: Some(oasp_sdk::GenerationParams {
+            temperature: Some(0.7),
+            top_k: Some(40),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let timed_out = tokio::time::timeout(std::time::Duration::from_millis(40), submit_fut).await;
+    assert!(timed_out.is_err());
+    let _ = release_submit_tx.send(());
+
+    let cancelled_tid = tokio::time::timeout(std::time::Duration::from_secs(2), cancel_rx)
+        .await
+        .expect("abandoned task.submit must trigger task.cancel")
+        .unwrap();
+    assert_eq!(cancelled_tid, "tsk_orphan_1");
+
+    // 3. GenerationParams f64 temperature & top_k + RpcError retry_after_ms.
+    let gp_json = serde_json::to_value(oasp_sdk::GenerationParams {
+        temperature: Some(0.7),
+        top_k: Some(40),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(gp_json["temperature"].to_string(), "0.7");
+    assert_eq!(gp_json["top_k"], 40);
+    let rpc_err = oasp_sdk::RpcError {
+        code: -32021,
+        message: "overloaded".into(),
+        data: Some(json!({ "retry_after_ms": 1500 })),
+    };
+    assert_eq!(rpc_err.retry_after_ms(), Some(1500));
+
+    server.abort();
+}

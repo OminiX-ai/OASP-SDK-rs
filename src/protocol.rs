@@ -146,11 +146,15 @@ pub struct Schedule {
     pub preemption_mode: Option<PreemptionMode>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EffectiveSchedule {
+    #[serde(default)]
     pub class: WorkloadClass,
+    #[serde(default)]
     pub priority: u8,
+    #[serde(default)]
     pub preemptible: bool,
+    #[serde(default)]
     pub clamped: bool,
 }
 
@@ -173,9 +177,11 @@ pub struct GenerationParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub temperature: Option<f32>,
+    pub temperature: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub top_p: Option<f32>,
+    pub top_p: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -243,12 +249,17 @@ impl Default for HelloParams {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerLimits {
+    #[serde(default)]
     pub replay_capacity_events: u64,
+    #[serde(default)]
     pub replay_ttl_ms: u64,
+    #[serde(default)]
     pub idempotency_ttl_ms: u64,
+    #[serde(default)]
     pub max_class: WorkloadClass,
+    #[serde(default)]
     pub max_priority: u8,
 }
 
@@ -442,15 +453,19 @@ impl EngineState {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct HelloResult {
+    #[serde(default)]
     pub protocol: String,
+    #[serde(default)]
     pub engine_epoch_id: String,
+    #[serde(default)]
     pub principal_id: String,
     #[serde(default)]
     pub server: Option<ServerInfo>,
     #[serde(default)]
     pub accepted_profiles: Vec<String>,
+    #[serde(default)]
     pub limits: ServerLimits,
     #[serde(default)]
     pub models: Vec<ModelInfo>,
@@ -552,9 +567,11 @@ pub struct CtxPinParams {
     pub ttl_ms: Option<u64>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CtxPinResult {
+    #[serde(default)]
     pub ok: bool,
+    #[serde(default)]
     pub ctx_id: String,
     #[serde(default)]
     pub tier: Option<KvTier>,
@@ -562,9 +579,11 @@ pub struct CtxPinResult {
     pub pinned_until_ms: Option<u64>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CtxUnpinResult {
+    #[serde(default)]
     pub ok: bool,
+    #[serde(default)]
     pub ctx_id: String,
 }
 
@@ -578,9 +597,11 @@ pub struct CtxHintParams {
     pub target_tier: Option<KvTier>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CtxHintResult {
+    #[serde(default)]
     pub ok: bool,
+    #[serde(default)]
     pub ctx_id: String,
     #[serde(default)]
     pub current_tier: Option<KvTier>,
@@ -593,8 +614,9 @@ pub struct CtxDropParams {
     pub cascade: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CtxDropResult {
+    #[serde(default)]
     pub deleted: bool,
     #[serde(default)]
     pub dropped_ids: Vec<String>,
@@ -645,14 +667,16 @@ pub struct TaskSubmitParams {
     pub acl: Option<Acl>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskSubmitResult {
     pub task_id: String,
     #[serde(default)]
     pub replica_id: Option<String>,
+    #[serde(default)]
     pub state: String,
     #[serde(default)]
     pub deduplicated: bool,
+    #[serde(default)]
     pub effective_schedule: EffectiveSchedule,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimated_ttft_ms: Option<u64>,
@@ -676,18 +700,25 @@ pub struct TaskReprioritizeResult {
     pub updated: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskCancelResult {
+    #[serde(default)]
     pub task_id: String,
+    #[serde(default)]
     pub cancelled: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskAttachResult {
+    #[serde(default)]
     pub task_id: String,
+    #[serde(default)]
     pub state: String,
+    #[serde(default)]
     pub earliest_seq: u64,
+    #[serde(default)]
     pub latest_seq: u64,
+    #[serde(default)]
     pub replayed: usize,
 }
 
@@ -804,6 +835,8 @@ pub struct TaskEvent {
     pub kind: Option<String>,
     #[serde(default)]
     pub delta: Option<String>,
+    #[serde(default)]
+    pub reasoning_content: Option<String>,
     #[serde(default)]
     pub item: Option<Value>,
     #[serde(default)]

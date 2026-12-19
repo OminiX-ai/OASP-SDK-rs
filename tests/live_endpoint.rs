@@ -3,11 +3,12 @@
 //! Run explicitly with:
 //! `OASP_LIVE_URL=http://127.0.0.1:8000 OASP_LIVE_KEY_FILE=~/.omlx/api-key cargo test -p oasp-sdk --test live_endpoint -- --ignored --nocapture`
 
+#[cfg(feature = "http")]
+use oasp_sdk::OaspHttpClient;
 use oasp_sdk::{
     CachePolicy, CtxForkParams, CtxHintParams, CtxHintState, CtxPinParams, GenerationParams,
     GroupCreateParams, GroupPolicy, HelloParams, KvTier, OASP_PROTOCOL_VERSION, OaspClient,
-    OaspEndpoint, OaspHttpClient, PinSpec, ReasoningEffort, Schedule, TaskSubmitParams, WarmMode,
-    WorkloadClass,
+    OaspEndpoint, PinSpec, ReasoningEffort, Schedule, TaskSubmitParams, WarmMode, WorkloadClass,
 };
 use serde_json::json;
 
@@ -40,6 +41,7 @@ async fn live_oasp_end_to_end_sdk_verification() {
     let (ep, model) = load_live_endpoint();
 
     // 1. HTTP discovery & health
+    #[cfg(feature = "http")]
     if let Some(http) = OaspHttpClient::from_endpoint(&ep).unwrap() {
         let health = http.health().await.expect("GET /health");
         assert_eq!(health.status, "healthy");
