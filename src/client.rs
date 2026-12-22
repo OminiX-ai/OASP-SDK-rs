@@ -8,7 +8,7 @@ use crate::protocol::{
     HelloParams, HelloResult, KvResidencyEvent, TaskAttachResult, TaskCancelResult, TaskEvent,
     TaskReprioritizeParams, TaskReprioritizeResult, TaskSubmitParams, TaskSubmitResult,
 };
-use crate::transport::{OaspEndpoint, connect_frames};
+use crate::transport::{OaspEndpoint, connect_frames, ws_payload_extra_timeout};
 use futures::{SinkExt, Stream, StreamExt};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -561,6 +561,7 @@ impl OaspClient {
             "params": params,
         })
         .to_string();
+        let effective_timeout = timeout.saturating_add(ws_payload_extra_timeout(frame.len()));
         let (tx, rx) = oneshot::channel();
         cmd_tx
             .send(OutboundCmd::Rpc {
@@ -569,7 +570,7 @@ impl OaspClient {
                 pending: PendingRpc::Standard(tx),
             })
             .map_err(|_| OaspError::Closed)?;
-        match tokio::time::timeout(timeout, rx).await {
+        match tokio::time::timeout(effective_timeout, rx).await {
             Ok(Ok(Ok(val))) => Ok(val),
             Ok(Ok(Err(rpc_err))) => Err(OaspError::Rpc(rpc_err)),
             Ok(Err(_)) => Err(OaspError::Closed),
@@ -618,6 +619,10 @@ impl OaspClient {
             "params": params,
         })
         .to_string();
+        let effective_timeout = self
+            .inner
+            .rpc_timeout
+            .saturating_add(ws_payload_extra_timeout(frame.len()));
         let (tx, rx) = oneshot::channel();
         self.inner
             .cmd_tx
@@ -632,7 +637,7 @@ impl OaspClient {
             id,
             settled: false,
         };
-        let outcome = tokio::time::timeout(self.inner.rpc_timeout, rx).await;
+        let outcome = tokio::time::timeout(effective_timeout, rx).await;
         match outcome {
             Ok(Ok(Ok((val, ev_rx)))) => {
                 waiter.settled = true;

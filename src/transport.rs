@@ -16,7 +16,45 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, HeaderName, HeaderValue};
 
-const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Base WebSocket write timeout for small control/RPC frames.
+const WS_WRITE_TIMEOUT_BASE: Duration = Duration::from_secs(10);
+/// Upper bound on per-frame WebSocket write timeout so dead sockets still tear down.
+const WS_WRITE_TIMEOUT_MAX: Duration = Duration::from_secs(300);
+/// Conservative upload throughput floor (16 KiB/s) used to scale write timeouts for
+/// large payloads (e.g. multimodal images over WAN or relayed Tailscale links).
+const WS_WRITE_MIN_THROUGHPUT_BYTES_PER_SEC: u64 = 16 * 1024;
+
+/// Additional upload time allowance for payloads larger than a single throughput quantum.
+///
+/// Returns `Duration::ZERO` for small frames (`< 16 KiB`) so normal RPC timeouts are
+/// unaffected, and scales linearly at 1 s per 16 KiB up to
+/// `WS_WRITE_TIMEOUT_MAX - WS_WRITE_TIMEOUT_BASE`.
+pub(crate) fn ws_payload_extra_timeout(payload_bytes: usize) -> Duration {
+    let extra_secs = (payload_bytes as u64) / WS_WRITE_MIN_THROUGHPUT_BYTES_PER_SEC;
+    let max_extra = WS_WRITE_TIMEOUT_MAX
+        .as_secs()
+        .saturating_sub(WS_WRITE_TIMEOUT_BASE.as_secs());
+    Duration::from_secs(extra_secs.min(max_extra))
+}
+
+/// Compute the WebSocket write timeout scaled by `payload_bytes`, clamped to
+/// `[WS_WRITE_TIMEOUT_BASE, WS_WRITE_TIMEOUT_MAX]`.
+pub(crate) fn ws_write_timeout(payload_bytes: usize) -> Duration {
+    WS_WRITE_TIMEOUT_BASE
+        .saturating_add(ws_payload_extra_timeout(payload_bytes))
+        .min(WS_WRITE_TIMEOUT_MAX)
+}
+
+fn ws_message_payload_len(msg: &WsMessage) -> usize {
+    match msg {
+        WsMessage::Text(txt) => txt.len(),
+        WsMessage::Binary(bin) => bin.len(),
+        WsMessage::Ping(p) | WsMessage::Pong(p) => p.len(),
+        WsMessage::Close(Some(frame)) => frame.reason.len(),
+        WsMessage::Close(None) => 0,
+        WsMessage::Frame(f) => f.len(),
+    }
+}
 
 fn redact_url(raw: &str) -> String {
     match url::Url::parse(raw) {
@@ -276,12 +314,29 @@ pub(crate) async fn connect_frames(endpoint: &OaspEndpoint) -> Result<(FrameSink
             tokio::spawn(async move {
                 while let Some(msg) = ws_out_rx.recv().await {
                     let is_close = matches!(msg, WsMessage::Close(_));
-                    let sent = tokio::time::timeout(WS_WRITE_TIMEOUT, ws_sink.send(msg)).await;
-                    if !matches!(sent, Ok(Ok(()))) || is_close {
-                        break;
+                    let payload_bytes = ws_message_payload_len(&msg);
+                    let write_timeout = ws_write_timeout(payload_bytes);
+                    match tokio::time::timeout(write_timeout, ws_sink.send(msg)).await {
+                        Ok(Ok(())) => {
+                            if is_close {
+                                break;
+                            }
+                        }
+                        Ok(Err(e)) => {
+                            tracing::debug!(error = %e, payload_bytes, "OASP WebSocket write failed");
+                            break;
+                        }
+                        Err(_) => {
+                            tracing::warn!(
+                                payload_bytes,
+                                timeout_secs = write_timeout.as_secs(),
+                                "OASP WebSocket write timed out"
+                            );
+                            break;
+                        }
                     }
                 }
-                let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, ws_sink.close()).await;
+                let _ = tokio::time::timeout(WS_WRITE_TIMEOUT_BASE, ws_sink.close()).await;
             });
 
             let pong_tx = ws_tx.clone();
@@ -499,5 +554,46 @@ impl OaspHttpClient {
 
     pub async fn kv_stats(&self) -> Result<OaspKvStatsResponse> {
         self.get_json("/v1/oasp/kv/stats", true).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ws_payload_extra_timeout_is_zero_for_small_frames() {
+        assert_eq!(ws_payload_extra_timeout(0), Duration::ZERO);
+        assert_eq!(ws_payload_extra_timeout(16 * 1024 - 1), Duration::ZERO);
+        assert_eq!(ws_payload_extra_timeout(16 * 1024), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn ws_write_timeout_scales_with_payload_and_clamps() {
+        assert_eq!(ws_write_timeout(0), WS_WRITE_TIMEOUT_BASE);
+        assert_eq!(ws_write_timeout(8 * 1024), Duration::from_secs(10));
+        // 200 KiB -> 10s base + 12s extra = 22s
+        assert_eq!(ws_write_timeout(200 * 1024), Duration::from_secs(22));
+        // 600 KiB -> 10s base + 37s extra = 47s
+        assert_eq!(ws_write_timeout(600 * 1024), Duration::from_secs(47));
+        // 1 MiB -> 10s base + 64s extra = 74s
+        assert_eq!(ws_write_timeout(1024 * 1024), Duration::from_secs(74));
+        // Multi-MiB payloads clamp at WS_WRITE_TIMEOUT_MAX (300s)
+        assert_eq!(ws_write_timeout(10 * 1024 * 1024), WS_WRITE_TIMEOUT_MAX);
+        assert_eq!(ws_write_timeout(usize::MAX), WS_WRITE_TIMEOUT_MAX);
+    }
+
+    #[test]
+    fn ws_message_payload_len_measures_each_variant() {
+        assert_eq!(ws_message_payload_len(&WsMessage::Text("hello".into())), 5);
+        assert_eq!(
+            ws_message_payload_len(&WsMessage::Binary(vec![0u8; 42].into())),
+            42
+        );
+        assert_eq!(
+            ws_message_payload_len(&WsMessage::Ping(vec![1u8; 4].into())),
+            4
+        );
+        assert_eq!(ws_message_payload_len(&WsMessage::Close(None)), 0);
     }
 }
