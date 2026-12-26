@@ -1252,7 +1252,9 @@ async fn semantic_boundaries_and_anchor_rpcs_roundtrip() {
                             }
                         }
                     });
-                    ws.send(WsMessage::Text(reply.to_string().into())).await.unwrap();
+                    ws.send(WsMessage::Text(reply.to_string().into()))
+                        .await
+                        .unwrap();
                 }
                 "ctx.anchors" => {
                     let reply = json!({
@@ -1271,7 +1273,9 @@ async fn semantic_boundaries_and_anchor_rpcs_roundtrip() {
                             }]
                         }
                     });
-                    ws.send(WsMessage::Text(reply.to_string().into())).await.unwrap();
+                    ws.send(WsMessage::Text(reply.to_string().into()))
+                        .await
+                        .unwrap();
                 }
                 "ctx.anchor.prefetch" => {
                     let reply = json!({
@@ -1287,7 +1291,9 @@ async fn semantic_boundaries_and_anchor_rpcs_roundtrip() {
                             "elapsed_ms": 12
                         }
                     });
-                    ws.send(WsMessage::Text(reply.to_string().into())).await.unwrap();
+                    ws.send(WsMessage::Text(reply.to_string().into()))
+                        .await
+                        .unwrap();
                 }
                 "ctx.anchor.drop" => {
                     let reply = json!({
@@ -1299,7 +1305,9 @@ async fn semantic_boundaries_and_anchor_rpcs_roundtrip() {
                             "boundary_id": frame["params"]["boundary_id"]
                         }
                     });
-                    ws.send(WsMessage::Text(reply.to_string().into())).await.unwrap();
+                    ws.send(WsMessage::Text(reply.to_string().into()))
+                        .await
+                        .unwrap();
                 }
                 _ => {
                     for r in mock.handle_frame(txt.as_str()) {

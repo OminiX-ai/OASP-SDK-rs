@@ -342,7 +342,9 @@ async fn live_oasp_semantic_boundaries_and_anchors_verification() {
         .ctx_fork(CtxForkParams {
             parent_ctx_id: Some(repo_id.clone()),
             model: Some(model.clone()),
-            items: Some(vec![json!({"role": "user", "content": "Reply with exactly: FORK_OK"})]),
+            items: Some(vec![
+                json!({"role": "user", "content": "Reply with exactly: FORK_OK"}),
+            ]),
             ..Default::default()
         })
         .await
@@ -364,7 +366,10 @@ async fn live_oasp_semantic_boundaries_and_anchors_verification() {
         .await
         .expect("ctx.anchor.prefetch");
     assert!(pf.ok);
-    println!("WS ctx.anchor.prefetch ok: tier={:?} hydrated_chunks={:?}", pf.tier, pf.hydrated_chunks);
+    println!(
+        "WS ctx.anchor.prefetch ok: tier={:?} hydrated_chunks={:?}",
+        pf.tier, pf.hydrated_chunks
+    );
 
     // Submit task on forked child ctx and verify completion
     let mut handle = client
