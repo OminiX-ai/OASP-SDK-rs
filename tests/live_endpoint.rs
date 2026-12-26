@@ -6,9 +6,11 @@
 #[cfg(feature = "http")]
 use oasp_sdk::OaspHttpClient;
 use oasp_sdk::{
-    CachePolicy, CtxForkParams, CtxHintParams, CtxHintState, CtxPinParams, GenerationParams,
-    GroupCreateParams, GroupPolicy, HelloParams, KvTier, OASP_PROTOCOL_VERSION, OaspClient,
-    OaspEndpoint, PinSpec, ReasoningEffort, Schedule, TaskSubmitParams, WarmMode, WorkloadClass,
+    CachePolicy, CtxAnchorDropParams, CtxAnchorPrefetchParams, CtxForkParams, CtxHintParams,
+    CtxHintState, CtxPinParams, GenerationParams, GroupCreateParams, GroupPolicy, HelloParams,
+    KvTier, OASP_PROTOCOL_VERSION, OaspClient, OaspEndpoint, PROFILE_SEMANTIC_V1, PinSpec,
+    ReasoningEffort, Schedule, SemanticAutoConfig, SemanticBoundary, SemanticBoundaryKind,
+    TaskSubmitParams, WarmMode, WorkloadClass,
 };
 use serde_json::json;
 
@@ -237,5 +239,169 @@ async fn live_oasp_end_to_end_sdk_verification() {
     assert!(dropped.deleted);
     assert!(dropped.dropped_ids.contains(&fork1.ctx_id));
     println!("Cascade dropped: {:?}", dropped.dropped_ids);
+    client.close();
+}
+
+#[tokio::test]
+#[ignore = "requires live OASP endpoint (set OASP_LIVE_URL and OASP_LIVE_MODEL)"]
+async fn live_oasp_semantic_boundaries_and_anchors_verification() {
+    let (ep, model) = load_live_endpoint();
+
+    let client = OaspClient::connect(ep.clone(), HelloParams::default())
+        .await
+        .expect("OASP WS connect");
+    assert!(
+        client
+            .hello()
+            .accepted_profiles
+            .iter()
+            .any(|p| p == PROFILE_SEMANTIC_V1),
+        "expected {PROFILE_SEMANTIC_V1} in accepted_profiles: {:?}",
+        client.hello().accepted_profiles
+    );
+
+    let salt = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let repo_id = format!("sdk_repo_{salt}");
+    let plan_id = format!("sdk_plan_{salt}");
+    let scratch_id = format!("sdk_scratch_{salt}");
+
+    let seg0 = (0..180)
+        .map(|i| format!("repo_{salt}_rule_{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let seg1 = (0..160)
+        .map(|i| format!("branch_{salt}_plan_{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let seg2 = (0..160)
+        .map(|i| format!("scratch_{salt}_tmp_{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let root = client
+        .ctx_fork(CtxForkParams {
+            model: Some(model.clone()),
+            instructions: Some(seg0),
+            items: Some(vec![
+                json!({"role": "user", "content": seg1}),
+                json!({"role": "assistant", "content": seg2}),
+            ]),
+            warm: Some(WarmMode::Eager),
+            semantic_boundaries: Some(vec![
+                SemanticBoundary {
+                    boundary_id: repo_id.clone(),
+                    message_index: Some(0),
+                    kind: Some(SemanticBoundaryKind::ImmutablePrefix),
+                    tier: Some(KvTier::L2),
+                    keep_state: Some(true),
+                    ..Default::default()
+                },
+                SemanticBoundary {
+                    boundary_id: plan_id.clone(),
+                    message_index: Some(1),
+                    kind: Some(SemanticBoundaryKind::BranchPoint),
+                    tier: Some(KvTier::L15),
+                    keep_state: Some(true),
+                    ..Default::default()
+                },
+                SemanticBoundary {
+                    boundary_id: scratch_id.clone(),
+                    message_index: Some(2),
+                    kind: Some(SemanticBoundaryKind::Ephemeral),
+                    tier: Some(KvTier::None),
+                    keep_state: Some(false),
+                    ..Default::default()
+                },
+            ]),
+            semantic_auto: Some(SemanticAutoConfig::default_agentic()),
+            ..Default::default()
+        })
+        .await
+        .expect("ctx.fork with semantic_boundaries");
+    println!(
+        "Semantic ctx.fork ok: ctx_id={} anchors={}",
+        root.ctx_id,
+        root.anchors.len()
+    );
+    assert!(root.anchors.iter().any(|a| a.boundary_id == repo_id));
+    assert!(root.anchors.iter().any(|a| a.boundary_id == plan_id));
+
+    // Query anchors via WS ctx.anchors
+    let listed = client
+        .ctx_anchors(Some(&root.ctx_id))
+        .await
+        .expect("ctx.anchors");
+    println!("WS ctx.anchors returned {} anchors", listed.anchors.len());
+    assert!(listed.anchors.iter().any(|a| a.boundary_id == repo_id));
+
+    // Fork directly by semantic boundary_id!
+    let child = client
+        .ctx_fork(CtxForkParams {
+            parent_ctx_id: Some(repo_id.clone()),
+            model: Some(model.clone()),
+            items: Some(vec![json!({"role": "user", "content": "Reply with exactly: FORK_OK"})]),
+            ..Default::default()
+        })
+        .await
+        .expect("ctx.fork by boundary_id");
+    assert_eq!(child.parent_ctx_id.as_deref(), Some(root.ctx_id.as_str()));
+    println!(
+        "Forked directly by boundary_id={repo_id} -> child={} parent={:?}",
+        child.ctx_id, child.parent_ctx_id
+    );
+
+    // Prefetch anchor
+    let pf = client
+        .ctx_anchor_prefetch(CtxAnchorPrefetchParams {
+            boundary_id: Some(repo_id.clone()),
+            target_tier: Some(KvTier::L1),
+            pin_ttl_ms: Some(30_000),
+            ..Default::default()
+        })
+        .await
+        .expect("ctx.anchor.prefetch");
+    assert!(pf.ok);
+    println!("WS ctx.anchor.prefetch ok: tier={:?} hydrated_chunks={:?}", pf.tier, pf.hydrated_chunks);
+
+    // Submit task on forked child ctx and verify completion
+    let mut handle = client
+        .task_submit(TaskSubmitParams {
+            model: Some(model),
+            ctx_id: Some(child.ctx_id.clone()),
+            generation: Some(GenerationParams {
+                max_output_tokens: Some(32),
+                reasoning_effort: Some(ReasoningEffort::None),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect("task.submit on boundary-forked ctx");
+    let done = handle.events.wait_terminal().await.expect("task terminal");
+    assert_eq!(done.event_type, "task.completed");
+    println!(
+        "Task on boundary-forked ctx completed: text={:?} timing={:?}",
+        done.completed_text(),
+        done.timing
+    );
+
+    // Drop scratch anchor & clean up root cascade
+    let dr = client
+        .ctx_anchor_drop(CtxAnchorDropParams {
+            boundary_id: scratch_id.clone(),
+            unpin: false,
+        })
+        .await
+        .expect("ctx.anchor.drop");
+    assert!(dr.ok);
+
+    let dropped = client
+        .ctx_drop(&root.ctx_id, true)
+        .await
+        .expect("ctx.drop cascade");
+    assert!(dropped.deleted);
     client.close();
 }

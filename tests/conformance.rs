@@ -1151,3 +1151,213 @@ async fn task_attach_pre_registers_early_events_and_abandoned_submit_cancels_orp
 
     server.abort();
 }
+
+#[tokio::test]
+async fn semantic_boundaries_and_anchor_rpcs_roundtrip() {
+    use oasp_sdk::{
+        CachePolicy, CtxAnchorDropParams, CtxAnchorPrefetchParams, PROFILE_SEMANTIC_V1,
+        SemanticAnchor, SemanticAutoAnchor, SemanticAutoConfig, SemanticBoundary,
+        SemanticBoundaryKind, SemanticCheckpoint,
+    };
+
+    // 1. Wire backwards-compatibility: legacy untyped semantic_boundaries still parse cleanly.
+    let legacy: Vec<SemanticBoundary> = serde_json::from_value(json!([
+        {"boundary_id": "b_sys", "prefix_token_estimate": 400},
+        {"boundary_id": "b_repo", "prefix_token_estimate": 8192, "kind": "immutable_prefix", "tier": "l2", "keep_state": true, "custom_tag": "octos"}
+    ]))
+    .unwrap();
+    assert_eq!(legacy.len(), 2);
+    assert_eq!(legacy[0].boundary_id, "b_sys");
+    assert_eq!(legacy[0].prefix_token_estimate, Some(400));
+    assert_eq!(legacy[1].kind, Some(SemanticBoundaryKind::ImmutablePrefix));
+    assert_eq!(legacy[1].tier, Some(KvTier::L2));
+    assert_eq!(legacy[1].keep_state, Some(true));
+    assert_eq!(legacy[1].extra.get("custom_tag"), Some(&json!("octos")));
+
+    // 2. Builder ergonomics + ephemeral tier="none" + SemanticAutoConfig.
+    let policy = CachePolicy {
+        read: Some(true),
+        write: Some(true),
+        pin_ttl_ms: Some(120_000),
+        semantic_boundaries: Some(vec![
+            SemanticBoundary::immutable_prefix("repo_v1", 4096).with_message_index(0),
+            SemanticBoundary::branch_point("plan_a", 4608).with_token_offset(4608),
+            SemanticBoundary::ephemeral("scratch_err", 5120),
+        ]),
+        semantic_auto: Some(SemanticAutoConfig::default_agentic()),
+        ..Default::default()
+    };
+    let v = serde_json::to_value(&policy).unwrap();
+    assert_eq!(v["semantic_boundaries"][0]["kind"], "immutable_prefix");
+    assert_eq!(v["semantic_boundaries"][0]["tier"], "l2");
+    assert_eq!(v["semantic_boundaries"][1]["tier"], "l1.5");
+    assert_eq!(v["semantic_boundaries"][2]["tier"], "none");
+    assert_eq!(
+        v["semantic_auto"]["auto_anchors"][0],
+        serde_json::to_value(SemanticAutoAnchor::ThinkingStart).unwrap()
+    );
+    let back: CachePolicy = serde_json::from_value(v).unwrap();
+    assert_eq!(back, policy);
+
+    // 3. Full WS round-trip of ctx.fork(semantic_boundaries) + ctx.anchors + ctx.anchor.prefetch + ctx.anchor.drop.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        let mut mock = MockServerState::default();
+        while let Some(Ok(msg)) = ws.next().await {
+            let WsMessage::Text(txt) = msg else { continue };
+            let frame: Value = serde_json::from_str(txt.as_str()).unwrap();
+            let id = frame.get("id").cloned().unwrap_or(Value::Null);
+            let method = frame["method"].as_str().unwrap_or("");
+            match method {
+                "ctx.fork" => {
+                    let bounds = frame["params"]["semantic_boundaries"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default();
+                    let anchors: Vec<Value> = bounds
+                        .iter()
+                        .map(|b| {
+                            json!({
+                                "boundary_id": b["boundary_id"],
+                                "ctx_id": "ctx_sem_1",
+                                "token_pos": b.get("token_offset").or_else(|| b.get("prefix_token_estimate")).unwrap_or(&json!(0)),
+                                "aligned_tokens": 4096,
+                                "kind": b.get("kind").cloned().unwrap_or(json!("immutable_prefix")),
+                                "tier": b.get("tier").cloned().unwrap_or(json!("l2")),
+                                "has_state": b.get("keep_state").and_then(Value::as_bool).unwrap_or(true),
+                                "auto_detected": false
+                            })
+                        })
+                        .collect();
+                    let reply = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "ctx_id": "ctx_sem_1",
+                            "model": "mock-generic",
+                            "token_count": 4608,
+                            "cached_tokens": 4096,
+                            "tier": "l1",
+                            "replica_id": "mock-0",
+                            "deduplicated": false,
+                            "anchors": anchors,
+                            "semantic_checkpoint": {
+                                "restored_boundary_id": "repo_v1",
+                                "restored_prefix_tokens": 4096,
+                                "re_prefill_tokens": 512,
+                                "anchors": anchors
+                            }
+                        }
+                    });
+                    ws.send(WsMessage::Text(reply.to_string().into())).await.unwrap();
+                }
+                "ctx.anchors" => {
+                    let reply = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "anchors": [{
+                                "boundary_id": "repo_v1",
+                                "ctx_id": "ctx_sem_1",
+                                "token_pos": 4096,
+                                "aligned_tokens": 4096,
+                                "kind": "immutable_prefix",
+                                "tier": "l2",
+                                "has_state": true,
+                                "auto_detected": false
+                            }]
+                        }
+                    });
+                    ws.send(WsMessage::Text(reply.to_string().into())).await.unwrap();
+                }
+                "ctx.anchor.prefetch" => {
+                    let reply = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "ok": true,
+                            "boundary_id": frame["params"]["boundary_id"],
+                            "ctx_id": "ctx_sem_1",
+                            "hydrated_chunks": 16,
+                            "hydrated_tokens": 4096,
+                            "tier": "l1",
+                            "elapsed_ms": 12
+                        }
+                    });
+                    ws.send(WsMessage::Text(reply.to_string().into())).await.unwrap();
+                }
+                "ctx.anchor.drop" => {
+                    let reply = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "ok": true,
+                            "deleted": true,
+                            "boundary_id": frame["params"]["boundary_id"]
+                        }
+                    });
+                    ws.send(WsMessage::Text(reply.to_string().into())).await.unwrap();
+                }
+                _ => {
+                    for r in mock.handle_frame(txt.as_str()) {
+                        ws.send(WsMessage::Text(r.into())).await.unwrap();
+                    }
+                }
+            }
+        }
+    });
+
+    let hello = HelloParams::default();
+    assert!(hello.profiles.iter().any(|p| p == PROFILE_SEMANTIC_V1));
+    let ep = OaspEndpoint::parse(&format!("ws://{addr}/v1/oasp/ws"), None).unwrap();
+    let client = OaspClient::connect(ep, hello).await.unwrap();
+
+    let forked = client
+        .ctx_fork(CtxForkParams {
+            model: Some("mock-generic".into()),
+            semantic_boundaries: Some(vec![
+                SemanticBoundary::immutable_prefix("repo_v1", 4096),
+                SemanticBoundary::branch_point("plan_a", 4608),
+            ]),
+            semantic_auto: Some(SemanticAutoConfig::default_agentic()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(forked.anchors.len(), 2);
+    let cp: SemanticCheckpoint = forked.semantic_checkpoint.unwrap();
+    assert_eq!(cp.restored_boundary_id.as_deref(), Some("repo_v1"));
+    assert_eq!(cp.restored_prefix_tokens, 4096);
+    assert_eq!(cp.re_prefill_tokens, 512);
+
+    let list = client.ctx_anchors(Some("ctx_sem_1")).await.unwrap();
+    assert_eq!(list.anchors.len(), 1);
+    let a: &SemanticAnchor = &list.anchors[0];
+    assert_eq!(a.boundary_id, "repo_v1");
+    assert!(a.has_state);
+
+    let pf = client
+        .ctx_anchor_prefetch(CtxAnchorPrefetchParams {
+            boundary_id: Some("repo_v1".into()),
+            target_tier: Some(KvTier::L1),
+            pin_ttl_ms: Some(60_000),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(pf.ok);
+    assert_eq!(pf.hydrated_tokens, 4096);
+
+    let dropped = client
+        .ctx_anchor_drop(CtxAnchorDropParams {
+            boundary_id: "repo_v1".into(),
+            unpin: true,
+        })
+        .await
+        .unwrap();
+    assert!(dropped.ok && dropped.deleted);
+    server.abort();
+}

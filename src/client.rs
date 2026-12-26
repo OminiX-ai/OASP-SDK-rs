@@ -2,11 +2,13 @@
 
 use crate::error::{OaspError, Result, RpcError};
 use crate::protocol::{
-    CtxDropParams, CtxDropResult, CtxForkParams, CtxForkResult, CtxHintParams, CtxHintResult,
-    CtxInspectResult, CtxPinParams, CtxPinResult, CtxUnpinResult, EngineState, GroupCancelResult,
-    GroupCreateParams, GroupCreateResult, GroupEvent, GroupSealResult, GroupStatusResult,
-    HelloParams, HelloResult, KvResidencyEvent, TaskAttachResult, TaskCancelResult, TaskEvent,
-    TaskReprioritizeParams, TaskReprioritizeResult, TaskSubmitParams, TaskSubmitResult,
+    CtxAnchorDropParams, CtxAnchorDropResult, CtxAnchorListResult, CtxAnchorPrefetchParams,
+    CtxAnchorPrefetchResult, CtxDropParams, CtxDropResult, CtxForkParams, CtxForkResult,
+    CtxHintParams, CtxHintResult, CtxInspectResult, CtxPinParams, CtxPinResult, CtxUnpinResult,
+    EngineState, GroupCancelResult, GroupCreateParams, GroupCreateResult, GroupEvent,
+    GroupSealResult, GroupStatusResult, HelloParams, HelloResult, KvResidencyEvent,
+    TaskAttachResult, TaskCancelResult, TaskEvent, TaskReprioritizeParams, TaskReprioritizeResult,
+    TaskSubmitParams, TaskSubmitResult,
 };
 use crate::transport::{OaspEndpoint, connect_frames, ws_payload_extra_timeout};
 use futures::{SinkExt, Stream, StreamExt};
@@ -703,6 +705,34 @@ impl OaspClient {
             cascade,
         };
         self.call("ctx.drop", serde_json::to_value(params)?).await
+    }
+
+    /// List registered semantic anchors (optionally scoped to a single `ctx_id`).
+    pub async fn ctx_anchors(&self, ctx_id: Option<&str>) -> Result<CtxAnchorListResult> {
+        let params = match ctx_id {
+            Some(cid) => json!({ "ctx_id": cid }),
+            None => json!({}),
+        };
+        self.call("ctx.anchors", params).await
+    }
+
+    /// Proactively promote a semantic anchor's KV blocks from L2/L1.5 into L1 device memory
+    /// (e.g. during an agent tool execution window) so the next turn resumes with sub-50ms TTFT.
+    pub async fn ctx_anchor_prefetch(
+        &self,
+        params: CtxAnchorPrefetchParams,
+    ) -> Result<CtxAnchorPrefetchResult> {
+        self.call("ctx.anchor.prefetch", serde_json::to_value(params)?)
+            .await
+    }
+
+    /// Drop (and optionally unpin) a semantic anchor by `boundary_id`.
+    pub async fn ctx_anchor_drop(
+        &self,
+        params: CtxAnchorDropParams,
+    ) -> Result<CtxAnchorDropResult> {
+        self.call("ctx.anchor.drop", serde_json::to_value(params)?)
+            .await
     }
 
     // ---- Tasks (`task.*`) ----

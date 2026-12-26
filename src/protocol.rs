@@ -10,12 +10,14 @@ pub const PROFILE_CORE_V1: &str = "oasp.core.v1";
 pub const PROFILE_SCHED_V1: &str = "oasp.sched.v1";
 pub const PROFILE_GROUP_V1: &str = "oasp.group.v1";
 pub const PROFILE_MULTIMODAL_V1: &str = "oasp.multimodal.v1";
+pub const PROFILE_SEMANTIC_V1: &str = "oasp.semantic.v1";
 
 pub const DEFAULT_PROFILES: &[&str] = &[
     PROFILE_CORE_V1,
     PROFILE_SCHED_V1,
     PROFILE_GROUP_V1,
     PROFILE_MULTIMODAL_V1,
+    PROFILE_SEMANTIC_V1,
 ];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +56,8 @@ pub enum KvTier {
     Cold,
     #[serde(rename = "evicted")]
     Evicted,
+    #[serde(rename = "none")]
+    None,
     #[serde(untagged)]
     Other(String),
 }
@@ -158,6 +162,221 @@ pub struct EffectiveSchedule {
     pub clamped: bool,
 }
 
+/// Semantic role of an agent-declared or engine-detected prefix boundary.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SemanticBoundaryKind {
+    /// Long-lived shared prefix (system prompt, tool schemas, repo/doc base) — ideal for L2/SSD persistence.
+    ImmutablePrefix,
+    /// Multi-agent fan-out or retry/rollback checkpoint — ideal for L1.5 RAM retention + state snapshot.
+    BranchPoint,
+    /// Tool-call / tool-result turn boundary (survives client tool JSON reformatting).
+    ToolTurn,
+    /// Pre-thinking / post-thinking cut point (survives reasoning-block stripping on subsequent turns).
+    ReasoningCut,
+    /// Standard chat message / turn boundary.
+    TurnEnd,
+    /// Transient content (scratchpad, raw error trace, about-to-be-compacted turn) — skip L1.5/L2 spillover.
+    Ephemeral,
+    #[serde(untagged)]
+    Other(String),
+}
+
+/// Engine-side automatic semantic boundary detector trigger (model-agnostic, FreeToken-style).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SemanticAutoAnchor {
+    ThinkingStart,
+    ThinkingEnd,
+    ToolCall,
+    TurnEnd,
+    #[serde(untagged)]
+    Other(String),
+}
+
+/// Generic configuration for engine-side automatic semantic anchor detection.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SemanticAutoConfig {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_anchors: Vec<SemanticAutoAnchor>,
+    /// Keep state/SWA alive immediately before `<think>` so stripping reasoning blocks stays 0-recompute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retain_before_thinking: Option<bool>,
+    /// Extra tokens retained before prompt end (guards template divergences like `<think>\n`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retain_gap_tokens: Option<u64>,
+    /// Optional periodic lossless state checkpoint stride in tokens (e.g. 4096 or 8192).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_stride_tokens: Option<u64>,
+}
+
+impl SemanticAutoConfig {
+    /// Recommended agentic preset: auto-anchor thinking/tool/turn boundaries and protect thinking cuts.
+    pub fn default_agentic() -> Self {
+        Self {
+            auto_anchors: vec![
+                SemanticAutoAnchor::ThinkingStart,
+                SemanticAutoAnchor::ThinkingEnd,
+                SemanticAutoAnchor::ToolCall,
+                SemanticAutoAnchor::TurnEnd,
+            ],
+            retain_before_thinking: Some(true),
+            retain_gap_tokens: Some(256),
+            checkpoint_stride_tokens: None,
+        }
+    }
+}
+
+/// Agent-declared semantic boundary attached to `ctx.fork`, `task.submit` (`cache.semantic_boundaries`),
+/// or message-level `oasp_boundary` annotations. Model-agnostic across SWA, MLA, DSA, and Mamba/GDN engines.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SemanticBoundary {
+    pub boundary_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_token_estimate: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_offset: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<SemanticBoundaryKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<KvTier>,
+    /// Preserve model-specific recurrent / sliding-window state (e.g. DSV4.1 SWA window, Mistral-5 Mamba2/GDP state)
+    /// at this boundary so forks/rollbacks resume with zero recompute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_state: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_ttl_ms: Option<u64>,
+    #[serde(flatten, default, skip_serializing_if = "HashMap::is_empty")]
+    pub extra: HashMap<String, Value>,
+}
+
+impl SemanticBoundary {
+    pub fn new(boundary_id: impl Into<String>) -> Self {
+        Self {
+            boundary_id: boundary_id.into(),
+            ..Default::default()
+        }
+    }
+
+    pub fn immutable_prefix(boundary_id: impl Into<String>, prefix_token_estimate: u64) -> Self {
+        Self {
+            boundary_id: boundary_id.into(),
+            prefix_token_estimate: Some(prefix_token_estimate),
+            kind: Some(SemanticBoundaryKind::ImmutablePrefix),
+            tier: Some(KvTier::L2),
+            keep_state: Some(true),
+            ..Default::default()
+        }
+    }
+
+    pub fn branch_point(boundary_id: impl Into<String>, prefix_token_estimate: u64) -> Self {
+        Self {
+            boundary_id: boundary_id.into(),
+            prefix_token_estimate: Some(prefix_token_estimate),
+            kind: Some(SemanticBoundaryKind::BranchPoint),
+            tier: Some(KvTier::L15),
+            keep_state: Some(true),
+            ..Default::default()
+        }
+    }
+
+    pub fn tool_turn(boundary_id: impl Into<String>, prefix_token_estimate: u64) -> Self {
+        Self {
+            boundary_id: boundary_id.into(),
+            prefix_token_estimate: Some(prefix_token_estimate),
+            kind: Some(SemanticBoundaryKind::ToolTurn),
+            tier: Some(KvTier::L1),
+            keep_state: Some(true),
+            ..Default::default()
+        }
+    }
+
+    pub fn reasoning_cut(boundary_id: impl Into<String>, prefix_token_estimate: u64) -> Self {
+        Self {
+            boundary_id: boundary_id.into(),
+            prefix_token_estimate: Some(prefix_token_estimate),
+            kind: Some(SemanticBoundaryKind::ReasoningCut),
+            tier: Some(KvTier::L15),
+            keep_state: Some(true),
+            ..Default::default()
+        }
+    }
+
+    pub fn ephemeral(boundary_id: impl Into<String>, prefix_token_estimate: u64) -> Self {
+        Self {
+            boundary_id: boundary_id.into(),
+            prefix_token_estimate: Some(prefix_token_estimate),
+            kind: Some(SemanticBoundaryKind::Ephemeral),
+            tier: Some(KvTier::None),
+            keep_state: Some(false),
+            ..Default::default()
+        }
+    }
+
+    pub fn with_tier(mut self, tier: KvTier) -> Self {
+        self.tier = Some(tier);
+        self
+    }
+
+    pub fn with_keep_state(mut self, keep_state: bool) -> Self {
+        self.keep_state = Some(keep_state);
+        self
+    }
+
+    pub fn with_token_offset(mut self, token_offset: u64) -> Self {
+        self.token_offset = Some(token_offset);
+        self
+    }
+
+    pub fn with_message_index(mut self, message_index: usize) -> Self {
+        self.message_index = Some(message_index);
+        self
+    }
+
+    pub fn with_pin_ttl_ms(mut self, pin_ttl_ms: u64) -> Self {
+        self.pin_ttl_ms = Some(pin_ttl_ms);
+        self
+    }
+}
+
+/// Engine-materialized semantic anchor returned in `ctx.fork`, `ctx.inspect`, `ctx.anchors`,
+/// and `task.completed` (`usage.semantic_checkpoint.anchors`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SemanticAnchor {
+    pub boundary_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ctx_id: Option<String>,
+    #[serde(default)]
+    pub token_pos: u64,
+    #[serde(default)]
+    pub aligned_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<SemanticBoundaryKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<KvTier>,
+    #[serde(default)]
+    pub has_state: bool,
+    #[serde(default)]
+    pub auto_detected: bool,
+    #[serde(flatten, default, skip_serializing_if = "HashMap::is_empty")]
+    pub extra: HashMap<String, Value>,
+}
+
+/// Semantic checkpoint restoration and anchor summary (`ADR 0002 Extension A` + `oasp.semantic.v1`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SemanticCheckpoint {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored_boundary_id: Option<String>,
+    #[serde(default)]
+    pub restored_prefix_tokens: u64,
+    #[serde(default)]
+    pub re_prefill_tokens: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anchors: Vec<SemanticAnchor>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CachePolicy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -169,7 +388,9 @@ pub struct CachePolicy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_complete: Option<CacheOnComplete>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub semantic_boundaries: Option<Vec<Value>>,
+    pub semantic_boundaries: Option<Vec<SemanticBoundary>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_auto: Option<SemanticAutoConfig>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -503,7 +724,11 @@ pub struct CtxForkParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin: Option<PinSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub semantic_boundaries: Option<Vec<Value>>,
+    pub semantic_boundaries: Option<Vec<SemanticBoundary>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_auto: Option<SemanticAutoConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acl: Option<Acl>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -532,7 +757,9 @@ pub struct CtxForkResult {
     #[serde(default)]
     pub deduplicated: bool,
     #[serde(default)]
-    pub semantic_checkpoint: Option<Value>,
+    pub semantic_checkpoint: Option<SemanticCheckpoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anchors: Vec<SemanticAnchor>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -556,6 +783,61 @@ pub struct CtxInspectResult {
     pub children_count: usize,
     #[serde(default)]
     pub created_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anchors: Vec<SemanticAnchor>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CtxAnchorPrefetchParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ctx_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_tier: Option<KvTier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_ttl_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CtxAnchorPrefetchResult {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub boundary_id: Option<String>,
+    #[serde(default)]
+    pub ctx_id: Option<String>,
+    #[serde(default)]
+    pub hydrated_chunks: usize,
+    #[serde(default)]
+    pub hydrated_tokens: usize,
+    #[serde(default)]
+    pub tier: Option<KvTier>,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CtxAnchorListResult {
+    #[serde(default)]
+    pub anchors: Vec<SemanticAnchor>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CtxAnchorDropParams {
+    pub boundary_id: String,
+    #[serde(default)]
+    pub unpin: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CtxAnchorDropResult {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub deleted: bool,
+    #[serde(default)]
+    pub boundary_id: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -750,6 +1032,8 @@ pub struct TaskUsage {
     pub output_tokens_details: OutputTokensDetails,
     #[serde(default)]
     pub kv_tier: Option<KvTier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_checkpoint: Option<SemanticCheckpoint>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

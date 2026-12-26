@@ -14,18 +14,21 @@ pub mod transport;
 pub use client::{OaspClient, TaskAttachHandle, TaskHandle, TaskStream};
 pub use error::{OaspError, OaspErrorCode, Result, RpcError};
 pub use protocol::{
-    Acl, CacheOnComplete, CachePolicy, ClientInfo, CtxDropParams, CtxDropResult, CtxForkParams,
-    CtxForkResult, CtxHintParams, CtxHintResult, CtxHintState, CtxInspectResult, CtxPinParams,
-    CtxPinResult, CtxUnpinResult, DEFAULT_PROFILES, DeadlinePolicy, DpKvStats, EffectiveSchedule,
-    EngineCounters, EngineState, GenerationParams, GroupCancelResult, GroupCreateParams,
-    GroupCreateResult, GroupEvent, GroupPolicy, GroupSealResult, GroupStatusResult, HelloParams,
-    HelloResult, IncompleteDetails, InputTokensDetails, KvOccupancy, KvResidencyEvent, KvTier,
-    Modality, ModelInfo, OASP_PROTOCOL_VERSION, OaspKvStatsResponse, OutputTokensDetails,
-    PROFILE_CORE_V1, PROFILE_GROUP_V1, PROFILE_MULTIMODAL_V1, PROFILE_SCHED_V1, PinSpec,
-    PreemptionMode, ReasoningEffort, ReplicaState, Schedule, ServerInfo, ServerLimits,
-    StarvationPolicy, TaskAttachResult, TaskCancelResult, TaskEvent, TaskReprioritizeParams,
-    TaskReprioritizeResult, TaskSubmitParams, TaskSubmitResult, TaskTiming, TaskUsage,
-    TelemetryConfig, WarmMode, WorkloadClass,
+    Acl, CacheOnComplete, CachePolicy, ClientInfo, CtxAnchorDropParams, CtxAnchorDropResult,
+    CtxAnchorListResult, CtxAnchorPrefetchParams, CtxAnchorPrefetchResult, CtxDropParams,
+    CtxDropResult, CtxForkParams, CtxForkResult, CtxHintParams, CtxHintResult, CtxHintState,
+    CtxInspectResult, CtxPinParams, CtxPinResult, CtxUnpinResult, DEFAULT_PROFILES,
+    DeadlinePolicy, DpKvStats, EffectiveSchedule, EngineCounters, EngineState, GenerationParams,
+    GroupCancelResult, GroupCreateParams, GroupCreateResult, GroupEvent, GroupPolicy,
+    GroupSealResult, GroupStatusResult, HelloParams, HelloResult, IncompleteDetails,
+    InputTokensDetails, KvOccupancy, KvResidencyEvent, KvTier, Modality, ModelInfo,
+    OASP_PROTOCOL_VERSION, OaspKvStatsResponse, OutputTokensDetails, PROFILE_CORE_V1,
+    PROFILE_GROUP_V1, PROFILE_MULTIMODAL_V1, PROFILE_SCHED_V1, PROFILE_SEMANTIC_V1, PinSpec,
+    PreemptionMode, ReasoningEffort, ReplicaState, Schedule, SemanticAnchor, SemanticAutoAnchor,
+    SemanticAutoConfig, SemanticBoundary, SemanticBoundaryKind, SemanticCheckpoint, ServerInfo,
+    ServerLimits, StarvationPolicy, TaskAttachResult, TaskCancelResult, TaskEvent,
+    TaskReprioritizeParams, TaskReprioritizeResult, TaskSubmitParams, TaskSubmitResult, TaskTiming,
+    TaskUsage, TelemetryConfig, WarmMode, WorkloadClass,
 };
 #[cfg(feature = "http")]
 pub use transport::OaspHttpClient;
