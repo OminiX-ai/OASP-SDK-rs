@@ -555,6 +555,62 @@ impl OaspHttpClient {
     pub async fn kv_stats(&self) -> Result<OaspKvStatsResponse> {
         self.get_json("/v1/oasp/kv/stats", true).await
     }
+
+    async fn post_json<B: serde::Serialize, T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T> {
+        let url = format!("{}{}", self.origin, path);
+        let mut req = self.http.post(&url).json(body);
+        if let Some(ref key) = self.api_key {
+            req = req.bearer_auth(key);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| OaspError::Transport(e.to_string()))?;
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| OaspError::Transport(e.to_string()))?;
+        if !status.is_success() {
+            return Err(OaspError::HttpStatus {
+                status: status.as_u16(),
+                body: text,
+            });
+        }
+        Ok(serde_json::from_str(&text)?)
+    }
+
+    /// List semantic anchors exposed by an OASP-native HTTP engine (`GET /v1/oasp/anchors`).
+    pub async fn anchors(
+        &self,
+        ctx_id: Option<&str>,
+    ) -> Result<crate::protocol::CtxAnchorListResult> {
+        let path = match ctx_id {
+            Some(cid) => format!("/v1/oasp/anchors?ctx_id={cid}"),
+            None => "/v1/oasp/anchors".to_string(),
+        };
+        self.get_json(&path, true).await
+    }
+
+    /// Prefetch a semantic anchor from L3/L2 into L1 HBM (`POST /v1/oasp/anchor/prefetch`).
+    pub async fn anchor_prefetch(
+        &self,
+        params: &crate::protocol::CtxAnchorPrefetchParams,
+    ) -> Result<crate::protocol::CtxAnchorPrefetchResult> {
+        self.post_json("/v1/oasp/anchor/prefetch", params).await
+    }
+
+    /// Drop a semantic anchor (`POST /v1/oasp/anchor/drop`).
+    pub async fn anchor_drop(
+        &self,
+        params: &crate::protocol::CtxAnchorDropParams,
+    ) -> Result<crate::protocol::CtxAnchorDropResult> {
+        self.post_json("/v1/oasp/anchor/drop", params).await
+    }
 }
 
 #[cfg(test)]
