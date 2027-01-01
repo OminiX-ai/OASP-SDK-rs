@@ -40,6 +40,12 @@ pub enum Modality {
     Asr,
     Tts,
     Embed,
+    Image,
+    Video,
+    Audio,
+    Rerank,
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +84,8 @@ pub enum PreemptionMode {
     #[default]
     PauseInSlot,
     CheckpointL15,
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1472,4 +1480,39 @@ pub struct GroupEvent {
     pub cancelled_task_ids: Vec<String>,
     #[serde(default)]
     pub ts_ms: u64,
+}
+
+#[cfg(test)]
+mod modality_tests {
+    use super::*;
+
+    #[test]
+    fn deserializes_video_image_audio_rerank_and_unknown_modalities() {
+        let cases = [
+            (r#"{"id":"wan","modality":"video"}"#, Modality::Video),
+            (r#"{"id":"flux","modality":"image"}"#, Modality::Image),
+            (r#"{"id":"qwen-audio","modality":"audio"}"#, Modality::Audio),
+            (
+                r#"{"id":"bge-rerank","modality":"rerank"}"#,
+                Modality::Rerank,
+            ),
+            (r#"{"id":"future","modality":"music_gen"}"#, Modality::Other),
+        ];
+        for (raw, expected) in cases {
+            let info: ModelInfo = serde_json::from_str(raw).expect("parse ModelInfo");
+            assert_eq!(info.modality, expected);
+        }
+    }
+
+    #[test]
+    fn deserializes_unknown_preemption_mode_without_error() {
+        let info: ModelInfo = serde_json::from_str(
+            r#"{"id":"m","modality":"llm","preemption_modes":["pause_in_slot","checkpoint_l2"]}"#,
+        )
+        .expect("parse ModelInfo");
+        assert_eq!(
+            info.preemption_modes,
+            vec![PreemptionMode::PauseInSlot, PreemptionMode::Other]
+        );
+    }
 }
